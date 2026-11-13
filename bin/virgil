@@ -1,64 +1,254 @@
 #!/usr/bin/env bash
+# Front end for the Virgil compiler: selects the target, runtime, and garbage collector.
 
-BIN=$(cd $(dirname ${BASH_SOURCE[0]}) && pwd)
-V3C_LINK=$BIN/v3c
+S=${BASH_SOURCE[0]}
+while [ -h "$S" ]; do
+	DIR=$(cd -P $(dirname "$S") >/dev/null 2>&1 && pwd)
+	S=$(readlink "$S")
+	[[ $S != /* ]] && S=$DIR/$S
+done
+BIN=$(cd -P $(dirname "$S") >/dev/null 2>&1 && pwd)
+VIRGIL=$(cd $BIN/.. && pwd)
+RT=$VIRGIL/rt
 
-debug=0
-NORM='[0;00m'
-CYAN='[0;36m'
-RED='[0;31m'
+TARGET=""
+GC=semispace
+RTMODE=full
+HEAP=""
+STACK=""
+COMPILER=""
+OUTPUT=""
+DRYRUN=0
+V3C_ARGS=()
+FILES=()
+PROG_ARGS=()
 
-if [ "-d" = "$1" ]; then
-	debug=1
+function usage() {
+	cat <<EOF
+Usage: virgil [command] [options] files.v3 [-- program args]
+       virgil compile [<target>] [options] files.v3
+
+Commands:
+  run        Run the program in the interpreter (default).
+  compile    Compile the program for a target; "compile <t>" is "compile --target=<t>".
+  exec       Compile the program for the host and run it.
+  profile    Run and profile the program in the interpreter.
+  targets    List the supported targets (and experimental ones).
+  gcs        List the available garbage collectors.
+
+Options:
+  --target=<t>     Compile for <t> (default: host, $(host_target)).
+  --gc=<name>      Use garbage collector <name> (default: semispace; see "virgil gcs").
+  --rt=<mode>      Runtime: full (default), nogc (allocate, never collect), or none.
+  --heap=<size>    Heap size, e.g. 200m.
+  --stack=<size>   Stack size, e.g. 2m.
+  --compiler=<c>   Compiler: current (default), stable, bootstrap, or a path.
+  --output=<dir>   Output directory.
+  --dry-run        Print the compiler command instead of running it.
+Other options (e.g. -O2, -print-phases) are passed to the compiler.
+EOF
+}
+
+function host_target() {
+	for h in $($BIN/dev/sense_host); do
+		case $h in
+			*-linux|*-darwin) [ -d $RT/$h ] && { echo $h; return; } ;;
+		esac
+	done
+	echo jar
+}
+
+function list_targets() {
+	echo "x86-64-linux x86-64-darwin x86-linux x86-darwin arm64-linux riscv64-linux jar"
+}
+
+function list_experimental_targets() {
+	echo "wasm-wasi1 wasm-wave wasm-linux wasm-gc-wasi1"
+}
+
+function is_target() {
+	echo $(list_targets) $(list_experimental_targets) | tr ' ' '\n' | grep -qx -- "$1"
+}
+
+# A collector is rt/gc (semispace) or any other rt/<name>/ directory that installs one.
+function list_gcs() {
+	echo semispace
+	for d in $RT/*/; do
+		d=$(basename $d)
+		[ "$d" = gc ] && continue
+		grep -lq "RiRuntime.gcCollect" $RT/$d/*.v3 2>/dev/null && echo $d
+	done
+}
+
+function check_gc() {
+	[ "$GC" = semispace ] && return
+	if ! list_gcs | grep -qx "$GC"; then
+		echo "virgil: unknown garbage collector \"$GC\" (available: $(list_gcs | tr '\n' ' '))" 1>&2
+		exit 1
+	fi
+}
+
+function gc_files() {
+	if [ "$GC" = semispace ]; then
+		echo $RT/gc/*.v3
+	else
+		echo $RT/gc/RiGc.v3 $RT/gc/GcStats.v3 $RT/$GC/*.v3
+	fi
+}
+
+function select_compiler() {
+	local host=$(host_target)
+	case "$COMPILER" in
+		""|current) V3C=${V3C:=$BIN/v3c} ;;
+		stable|bootstrap) V3C=$BIN/$COMPILER/$host/Aeneas ;;
+		*) V3C=$COMPILER ;;
+	esac
+}
+
+function parse_args() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--target=*)   TARGET=${1#*=} ;;
+			--gc=*)       GC=${1#*=} ;;
+			--rt=*)       RTMODE=${1#*=} ;;
+			--heap=*)     HEAP=${1#*=} ;;
+			--stack=*)    STACK=${1#*=} ;;
+			--compiler=*) COMPILER=${1#*=} ;;
+			--output=*)   OUTPUT=${1#*=} ;;
+			--dry-run)    DRYRUN=1 ;;
+			--help|-help) usage; exit 0 ;;
+			--)           shift; PROG_ARGS=("$@"); return ;;
+			*.v3)         FILES+=("$1") ;;
+			-*)           V3C_ARGS+=("$1") ;;
+			*)            [ $command = compile ] && FILES+=("$1") || { PROG_ARGS=("$@"); return; } ;;
+		esac
+		shift
+	done
+}
+
+function execute() {
+	if [ $DRYRUN = 1 ]; then
+		printf '%q ' "$@"
+		echo
+		return 0
+	fi
+	"$@"
+}
+
+# Build the compiler arguments for a native target, choosing runtime files by {RTMODE} and {GC}.
+function native_args() {
+	local t=$1 n=$RT/native
+	local rt_files flags
+	[ "$RTMODE" = full ] && check_gc
+	case "$RTMODE" in
+		full) rt_files="$(echo $RT/$t/*.v3 $n/*.v3) $(gc_files)"; flags="-rt.sttables -rt.gc -rt.gctables" ;;
+		nogc) rt_files="$(echo $RT/$t/*.v3 $n/RiRuntime.v3 $n/NativeStackPrinter.v3 $n/NativeFileStream.v3)"; flags="-rt.sttables -rt.gc" ;;
+		none) rt_files="$(echo $RT/$t/*.v3 $n/NativeFileStream.v3)"; flags="" ;;
+		*) echo "virgil: unknown runtime mode \"$RTMODE\" (full, nogc, none)" 1>&2; exit 1 ;;
+	esac
+	local heap=${HEAP:-200m} stack=${STACK:-2m}
+	case $t in
+		x86-linux)  heap=${HEAP:-100m}; stack=${STACK:-1m} ;;
+		x86-darwin) heap=${HEAP:-100m}; stack=$STACK ;;
+	esac
+	ARGS=(-heap-size=$heap ${stack:+-stack-size=$stack} -target=$t $flags "-rt.files=$rt_files")
+}
+
+# Build the compiler arguments for a wasm target with a linear memory and a Virgil GC.
+function wasm_args() {
+	local t=$1 n=$RT/native w=$RT/$1
+	local rt_files flags opts
+	[ "$RTMODE" = full ] && check_gc
+	case $t in
+		wasm-wasi1)
+			opts="-entry-export=_start"
+			rt_files="$(echo $w/*.v3 $RT/wasm-wasi1-common/*.v3)" ;;
+		wasm-wave)
+			opts="-wasm.runcmd=wizeng"
+			rt_files="$(echo $w/wave.v3 $w/System.v3 $w/RiRuntime.v3)" ;;
+		wasm-linux)
+			[ "$RTMODE" != full ] && { echo "virgil: target $t supports only --rt=full" 1>&2; exit 1; }
+			opts="-entry-export=_start"
+			rt_files="$(echo $w/*.v3)" ;;
+	esac
+	case "$RTMODE" in
+		full)
+			[ $t = wasm-wave ] && rt_files="$rt_files $w/ShadowStackScanner.v3"
+			rt_files="$rt_files $n/NativeGlobalsScanner.v3 $n/NativeFileStream.v3 $(gc_files)"
+			flags="-rt.gc -rt.gctables" ;;
+		nogc)
+			rt_files="$rt_files $n/NativeFileStream.v3"; flags="" ;;
+		none) echo "virgil: target $t does not support --rt=none" 1>&2; exit 1 ;;
+		*) echo "virgil: unknown runtime mode \"$RTMODE\" (full, nogc, none)" 1>&2; exit 1 ;;
+	esac
+	ARGS=($opts -heap-size=${HEAP:-100m} -target=wasm $flags "-rt.files=$rt_files")
+}
+
+function compile_args() {
+	local t=${TARGET:-$(host_target)}
+	case $t in
+		jar|jvm)
+			[ "$GC" != semispace -o "$RTMODE" != full ] && echo "virgil: --gc and --rt do not apply to the JVM target" 1>&2
+			ARGS=(-target=jar -jvm.script -jvm.rt-path=$RT/jvm/bin) ;;
+		x86-64-linux|x86-64-darwin|x86-linux|x86-darwin|arm64-linux|riscv64-linux)
+			native_args $t ;;
+		wasm-wasi1|wasm-wave|wasm-linux)
+			wasm_args $t ;;
+		wasm-gc-wasi1)
+			[ "$GC" != semispace -o "$RTMODE" != full ] && echo "virgil: --gc and --rt do not apply to the wasm-gc target" 1>&2
+			local w=$RT/wasm-gc-wasi1
+			ARGS=(-entry-export=_start -heap-start-addr=0x200000 -heap-size=${HEAP:-100m} -target=wasm-gc "-rt.files=$(echo $w/*.v3 $RT/wasm-wasi1-common/*.v3)") ;;
+		*)
+			echo "virgil: unsupported target \"$t\" (supported: $(list_targets); experimental: $(list_experimental_targets))" 1>&2; exit 1 ;;
+	esac
+	[ -n "$OUTPUT" ] && ARGS+=(-output=$OUTPUT)
+}
+
+function do_compile() {
+	select_compiler
+	compile_args
+	execute $V3C "${ARGS[@]}" "${V3C_ARGS[@]}" "${FILES[@]}"
+}
+
+function do_exec() {
+	TARGET=${TARGET:-$(host_target)}
+	OUTPUT=${OUTPUT:-${TMPDIR:-/tmp}/virgil-$USER}
+	mkdir -p $OUTPUT
+	do_compile || exit $?
+	local name=$(basename "${FILES[0]}" .v3)
+	for a in "${V3C_ARGS[@]}"; do
+		case "$a" in -program-name=*) name=${a#*=} ;; esac
+	done
+	execute $OUTPUT/$name "${PROG_ARGS[@]}"
+}
+
+function do_run() {
+	select_compiler
+	execute $V3C -run "${V3C_ARGS[@]}" "${FILES[@]}" "${PROG_ARGS[@]}"
+}
+
+function do_profile() {
+	select_compiler
+	execute $V3C -run -profile "${V3C_ARGS[@]}" "${FILES[@]}" "${PROG_ARGS[@]}"
+}
+
+command=run
+case "$1" in
+	run|compile|exec|profile) command=$1; shift ;;
+	targets) list_targets; echo "experimental: $(list_experimental_targets)"; exit 0 ;;
+	gcs) list_gcs; exit 0 ;;
+	help) usage; exit 0 ;;
+	"") usage; exit 255 ;;
+esac
+
+if [ $command = compile ] && [ $# -gt 0 ] && is_target "$1"; then
+	TARGET=$1
 	shift
 fi
 
-function execute() {
-	[ "$debug" = 1 ] && echo $*
-	$*
-}
-
-help_run="Run the source program in the interpreter."
-function do_run() {
-	execute $V3C_LINK -run $*
-}
-
-help_compile="Compile the source program to an executable."
-function do_compile() {
-	execute $V3C_LINK-jar $*
-}
-
-help_profile="Run and profile the source program in the interpreter."
-function do_profile() {
-	execute $V3C_LINK -run -profile $*
-}
-
-function usage() {
-    echo "Usage: virgil [-d] [command] [options] files [args]"
-    echo "Available commands:"
-    for run_command in $(declare -Ff | grep 'do_' | cut -d ' ' -f3 | sort); do
-        local command=${run_command/do_/}
-        local help_var="help_${command}"
-        local help=${!help_var}
-        if [ -z "$help" ]; then
-            local help="[no description available]"
-        fi
-        printf "  %-12s %s\n" "$command" "$help" | head -n 1
-    done
-}
-
-if [ $# = 0 ]; then
-  usage
-  exit 255
+parse_args "$@"
+if [ $command != compile ] && [ ${#FILES[@]} = 0 ]; then
+	echo "virgil: no input files" 1>&2
+	exit 255
 fi
-
-run_command="do_${1}"
-
-command_type=$(type -t ${run_command})
-if [ "${command_type}" = "function" ]; then
-  shift
-  $run_command $*
-else
-  do_run $*
-fi
-
+do_$command
