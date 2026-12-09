@@ -1,0 +1,289 @@
+// When looking at a single edge (or return), what are the nodes that most recently updated ctl and state components?
+// Used to compute along the way and to select between incoming envs at a join
+// {sel} tracks the branch conditions taken to get here (for use by val/state selects in merges)
+class SovEnv(var ctl: SovNode, var sel: SovNode, state: Array<SovNode>) { }
+
+// Returns null for methods we can't handle yet, e.g. with loops
+class SovBuilder(context: SsaContext, ssa: SsaGraph) {
+	def graph = SovGraph.new();
+	def values = Ssa.newMap<SovNode>();
+
+	// control and current producer of each state component, for the code being walked
+	var env: SovEnv;
+	// reason for failure if we fail to build
+	var unsupported: string;
+
+	// track environments along each edge
+	// envs[block srpo_num][i] is that block's i'th predecessor's environment
+	var envs: Array<Array<SovEnv>>;
+
+	// environment and return values at each return
+	def returns = Vector<SovEnv>.new();
+	def returnVals = Vector<Array<SovNode>>.new();
+
+	var order: SsaBlockOrder;
+	// splitCond[block srpo_num] is the toctl node of the if that ends that block
+	var splitCond: Array<SovNode>;
+
+	def build() -> SovGraph {
+		order = Ssa.computeBlockOrder(ssa, false, false);
+		if (order.loops != null) {
+			fail("loops");
+			return null;
+		}
+		order.computeDominators();
+		envs = Array<Array<SovEnv>>.new(order.order.length);
+		splitCond = Array<SovNode>.new(order.order.length);
+
+		// initial env: state and ctl
+		var state = Array<SovNode>.new(SovStateComponent.count);
+		for (s in SovStateComponent.set.all) state[s.tag] = graph.start;
+		var trueCtl = graph.ctlConst(SovCtlVal.TRUE);
+		env = SovEnv.new(trueCtl, trueCtl, state);
+
+		// initialize params
+		for (p in ssa.params) values[p] = graph.add(SovParam.new(p.index, p.vtype));
+
+		// build: walk SSA graph in reverse postorder
+		for (i < order.order.length) {
+			if (unsupported != null) break;
+			var block = order.order[i];
+			if (block != ssa.startBlock) joinPreds(block);
+			visit(block);
+		}
+
+		if (unsupported == null) finish();
+		return if(unsupported == null, graph);
+	}
+
+	// Prepare to visit a block by `join`ing the output envs along its incoming edges
+	// Sets ctl, state and the phis of {block} from the envs of its incoming edges
+	def joinPreds(block: SsaBlock) {
+		var predEnvs = envs[block.info.srpo_num];
+
+		// compute phi inputs' value nodes for each pred
+		var predPhiInputs = Array<Array<SovNode>>.new(block.preds.length);
+		for (i < block.preds.length) {
+			if (predEnvs == null || predEnvs[i] == null) {
+				fail("unreachable pred");
+				return;
+			}
+			var phiInputs = Vector<SovNode>.new();
+			for (instr = block.next; SsaPhi.?(instr); instr = instr.next) {
+				phiInputs.put(value(SsaPhi.!(instr).inputs[i].dest));
+			}
+			predPhiInputs[i] = phiInputs.extract();
+		}
+
+		// select each pred's values by its sel, or by the dominating if's condition when that's enough
+		var conds = sels(predEnvs);
+		var split = splitOf(block);
+		if (split.0 != null) {
+			// put the false side first, so the chain is select(cond, trueSide, falseSide)
+			var trueIdx = split.1, falseIdx = 1 - trueIdx;
+			predEnvs = [predEnvs[falseIdx], predEnvs[trueIdx]];
+			predPhiInputs = [predPhiInputs[falseIdx], predPhiInputs[trueIdx]];
+			conds = Array<SovNode>.new(2);
+			conds[1] = split.0;
+		}
+
+		// execute the join: add select nodes, set env, and return selected phi values
+		var phiVals = join(predEnvs, predPhiInputs, conds);
+		var phiIndex = 0;
+		for (instr = block.next; SsaPhi.?(instr); instr = instr.next) {
+			values[SsaPhi.!(instr)] = phiVals[phiIndex++];
+		}
+	}
+
+	// Combine envs, plus one value per env for each of {inVals}' columns (phi inputs or return values).
+	// {conds[i]} picks edge i's state and values (edge 0 is the fallback). At most one is true.
+	// {inVals[i][k]} is node computing k'th value (phi input or return value) for i'th incoming edge
+	// Sets {env} to the joined env and returns the joined values.
+	// Each chain starts from edge 0 and wraps each later edge around it; chains are built one at a time.
+	def join(inEnvs: Array<SovEnv>, inVals: Array<Array<SovNode>>, conds: Array<SovNode>) -> Array<SovNode> {
+		// select chain for ctl, and for sel unless it's the same as ctl on every edge
+		var joinedCtl = inEnvs[0].ctl, joinedSel = inEnvs[0].sel, sameSel = true;
+		for (e in inEnvs) if (e.sel != e.ctl) sameSel = false;
+		for (i = 1; i < inEnvs.length; i++) {
+			joinedCtl = ctlOr(inEnvs[i].ctl, joinedCtl);
+			if (!sameSel) joinedSel = ctlOr(inEnvs[i].sel, joinedSel);
+		}
+		if (sameSel) joinedSel = joinedCtl;
+		// select chain for each state component
+		var joinedState = Arrays.dup(inEnvs[0].state);
+		for (comp in SovStateComponent.set.all) {
+			for (i = 1; i < inEnvs.length; i++) {
+				var edgeState = inEnvs[i].state[comp.tag];
+				if (edgeState != joinedState[comp.tag]) {
+					joinedState[comp.tag] = graph.add(SovSelectState.new(comp, conds[i], edgeState, joinedState[comp.tag]));
+				}
+			}
+		}
+		// select chain for each value
+		var joinedVals = Arrays.dup(inVals[0]);
+		for (k < joinedVals.length) {
+			for (i = 1; i < inEnvs.length; i++) {
+				var edgeVal = inVals[i][k];
+				if (edgeVal != joinedVals[k]) {
+					joinedVals[k] = graph.add(SovSelectVal.new(conds[i], edgeVal, joinedVals[k]));
+				}
+			}
+		}
+		env = SovEnv.new(joinedCtl, joinedSel, joinedState);
+		return joinedVals;
+	}
+
+	def sels(edgeEnvs: Array<SovEnv>) -> Array<SovNode> {
+		var result = Array<SovNode>.new(edgeEnvs.length);
+		for (i < edgeEnvs.length) result[i] = edgeEnvs[i].sel;
+		return result;
+	}
+
+	// If {block}'s two preds come from opposite sides of the if that dominates it,
+	// returns that if's condition and which pred is on its true side.
+	def splitOf(block: SsaBlock) -> (SovNode, int) {
+		if (block.preds.length != 2) return (null, -1);
+		var dom = block.info.dom_parent.block;
+		var cond = splitCond[dom.info.srpo_num];
+		if (cond == null) return (null, -1);
+		var s0 = side(dom, block.preds[0]), s1 = side(dom, block.preds[1]);
+		if (s0 < 0 || s1 < 0 || s0 == s1) return (null, -1);
+		return (cond, if(s0 == 0, 0, 1));
+	}
+
+	// Which successor of {dom} edge {edge} must have come through: 0 (true), 1 (false), or -1 if either could.
+	// A side counts only if its successor has {dom} as its only pred and dominates {edge}'s source.
+	def side(dom: SsaBlock, edge: SsaCfEdge) -> int {
+		var predBlock = edge.src.block();
+		for (s < 2) {
+			var arm = dom.succ(s);
+			if (predBlock == dom) {
+				if (arm == edge) return s;
+				continue;
+			}
+			var armDest = arm.dest;
+			if (armDest.preds.length == 1 && order.isDominator(armDest.info, predBlock.info)) return s;
+		}
+		return -1;
+	}
+
+	def visit(block: SsaBlock) {
+		for (i = block.next; i != block && unsupported == null; i = i.next) {
+			match (i) {
+				x: SsaParam => ;
+				x: SsaPhi => ;
+				x: SsaApplyOp => applyOp(x);
+				x: SsaGoto => send(block.succ(0), env.ctl, env.sel);
+				x: SsaIf => {
+					var cond = graph.add(SovToCtl.new(value(x.input0())));
+					splitCond[block.info.srpo_num] = cond;
+					sendSplit(block.succ(0), cond);
+					sendSplit(block.succ(1), graph.add(SovNot.new(cond)));
+				}
+				x: SsaReturn => {
+					var vals = Vector<SovNode>.new();
+					for (e in x.inputs) vals.put(value(e.dest));
+					returns.put(SovEnv.new(env.ctl, env.sel, Arrays.dup(env.state)));
+					returnVals.put(vals.extract());
+				}
+				x: SsaSwitch => {
+					var key = value(x.input0()), none: SovNode = graph.ctlConst(SovCtlVal.TRUE);
+					for (c < x.size() - 1) {
+						var hit = graph.add(SovIsVal.new(key, graph.add(SovConst.new(x.keyType, Int.box(c)))));
+						sendSplit(block.succ(c), hit);
+						none = ctlAnd(none, graph.add(SovNot.new(hit)));
+					}
+					sendSplit(block.succ(x.size() - 1), none);
+				}
+				x: SsaThrow => fail("throw");
+				x: SsaInstr => if (!x.isDebug()) fail("instruction");
+			}
+		}
+	}
+
+	// Record the env along {edge}: control {ctl}, branch conditions {sel} and the current state
+	def send(edge: SsaCfEdge, ctl: SovNode, sel: SovNode) {
+		var dest = edge.dest, blockNum = dest.info.srpo_num;
+		if (envs[blockNum] == null) envs[blockNum] = Array<SovEnv>.new(dest.preds.length);
+		envs[blockNum][edge.desti] = SovEnv.new(ctl, sel, Arrays.dup(env.state));
+	}
+
+	// Send along {edge} when the branch to it is taken if {cond}
+	def sendSplit(edge: SsaCfEdge, cond: SovNode) {
+		var ctl = ctlAnd(env.ctl, cond);
+		send(edge, ctl, if(env.sel == env.ctl, ctl, ctlAnd(env.sel, cond)));
+	}
+
+	def finish() {
+		if (returns.length == 0) {
+			fail("no return");
+			return;
+		}
+		var retEnvs = returns.extract(), inVals = returnVals.extract();
+		// A void method can have both `ret` and `ret(void value)`; pad the shorter ones with void.
+		var max = 0;
+		for (edgeVals in inVals) if (edgeVals.length > max) max = edgeVals.length;
+		for (i < inVals.length) {
+			var edgeVals = inVals[i];
+			if (edgeVals.length == max) continue;
+			var padded = Array<SovNode>.new(max);
+			for (k < max) padded[k] = if(k < edgeVals.length, edgeVals[k], graph.add(SovConst.new(Void.TYPE, Values.BOTTOM)));
+			inVals[i] = padded;
+		}
+		var retVals = join(retEnvs, inVals, sels(retEnvs));
+		var inputs = Vector<SovNode>.new().put(env.ctl);
+		for (s in SovStateComponent.set.all) inputs.put(env.state[s.tag]);
+		for (v in retVals) inputs.put(v);
+		graph.finish = graph.add(SovFinish.new(inputs.extract()));
+	}
+
+	// Compute `and` of two control nodes
+	def ctlAnd(outerCtl: SovNode, innerCtl: SovNode) -> SovNode {
+		if (outerCtl == graph.ctlConst(SovCtlVal.TRUE)) return innerCtl;
+		return graph.add(SovSelectCtl.new(outerCtl, innerCtl, graph.ctlConst(SovCtlVal.FALSE)));
+	}
+
+	// Compute `or` of two control nodes
+	def ctlOr(left: SovNode, right: SovNode) -> SovNode {
+		return graph.add(SovSelectCtl.new(left, graph.ctlConst(SovCtlVal.TRUE), right));
+	}
+
+	def applyOp(x: SsaApplyOp) {
+		var effects = SovEffects.of(x);
+		var inputs = Vector<SovNode>.new().put(env.ctl);
+		for (s in effects) inputs.put(env.state[s.tag]);
+		for (e in x.inputs) inputs.put(value(e.dest));
+		var node = graph.add(SovApply.new(x.op, effects, inputs.extract()));
+		for (s in effects) env.state[s.tag] = node;
+		if (SovEffects.canTrap(x)) env.ctl = ctlAnd(env.ctl, node);
+		values[x] = node;
+	}
+
+	// Constants aren't in any block, so they are mapped on first use.
+	def value(instr: SsaInstr) -> SovNode {
+		if (values.has(instr)) return values[instr];
+		var ssaConst = SsaConst.!(instr);
+		var node = graph.add(SovConst.new(ssaConst.vtype, ssaConst.val));
+		values[instr] = node;
+		return node;
+	}
+
+	def fail(why: string) {
+		if (unsupported == null) unsupported = why;
+	}
+}
+
+// Which state components an operator reads and writes (the same set for both).
+// Coarse for now: anything not pure touches HEAP.
+component SovEffects {
+	def NONE: SovStateComponent.set;
+	def of(instr: SsaApplyOp) -> SovStateComponent.set {
+		if ((instr.op.opcode.facts() | instr.facts).O_PURE) return NONE;
+		return SovStateComponent.HEAP;
+	}
+	// Only the opcode's own facts: the optimizer marks e.g. reads of immutable fields O_PURE,
+	// but they still null-check.
+	def canTrap(instr: SsaApplyOp) -> bool {
+		return !instr.op.opcode.facts().O_PURE;
+	}
+}
