@@ -206,6 +206,9 @@ class Arm64DarwinBackend extends Arm64Backend {
 	def PARAM5 = Arm64Regs.R5;
 	def SYS_exit: u16 = 1;
 	def SYS_write: u16 = 4;
+	def SYS_sigaction: u16 = 46;
+	def SYS_sigreturn: u16 = 184;
+	def SA_SIGINFO: i16 = 0x40;
 
 	// Store argc from X0 at [SP] before anything can clobber X0. genTestInputs reads argc
 	// from [SP] (as on Linux), so the slot must hold it when the test inputs are loaded.
@@ -259,12 +262,58 @@ class Arm64DarwinBackend extends Arm64Backend {
 		asm.movd_r_u16(SYSNUM, SYS_write);
 		asm.svc80();
 	}
+	// The signal stub is installed as the sigaction trampoline (sa_tramp). The kernel enters
+	// it with X0 = handler, X1 = infostyle, X2 = signum, X3 = siginfo, X4 = ucontext and
+	// X5 = sigreturn token. It calls RiRuntime.signal(signum, siginfo, ucontext) and, if
+	// that returns, resumes the interrupted context with sigreturn(ucontext, infostyle, token).
 	def genSignalHandlerStub() {
-		// Signal handling is not implemented for this target yet: the runtime's RiOs
-		// installs no handlers, so no signal stub is needed.
+		var handler_meth = mach.runtime.getRiSignal();
+		if (handler_meth == null) return;
+		mach.runtime.bindAddr(CiRuntimeModule.SIGNAL_STUB, w);
+
+		// save the kernel's arguments; Virgil code may clobber every register
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 48, 0);
+		asm.stur_x_r_r_i9(Arm64Regs.R1, Regs.SP, 0);	// infostyle
+		asm.stur_x_r_r_i9(Arm64Regs.R4, Regs.SP, 8);	// ucontext
+		asm.stur_x_r_r_i9(Arm64Regs.R5, Regs.SP, 16);	// sigreturn token
+		asm.stur_x_r_r_i9(Arm64Regs.R2, Regs.SP, 24);	// signum
+		asm.stur_x_r_r_i9(Arm64Regs.R3, Regs.SP, 32);	// siginfo
+
+		// call RiRuntime.signal(signum: int, siginfo: Pointer, ucontext: Pointer); X0 is "this"
+		asm.movq_r_u16(Arm64Regs.R0, 0);			// "this" = null
+		asm.ldur_x_r_r_i9(Arm64Regs.R1, Regs.SP, 24);	// signum
+		asm.ldur_x_r_r_i9(Arm64Regs.R2, Regs.SP, 32);	// siginfo
+		asm.ldur_x_r_r_i9(Arm64Regs.R3, Regs.SP, 8);	// ucontext
+		asm.bl_i26(patcher.REL_IMM26_MARKER);
+		patcher.record(PatchKind.ARM64_REL_IMM26, mach.addrOfMethod(handler_meth));
+
+		// RiRuntime.signal returned: resume the interrupted context
+		mach.runtime.bindAddr(CiRuntimeModule.SIGNAL_RESTORER, w);
+		asm.ldur_x_r_r_i9(PARAM0, Regs.SP, 8);	// ucontext
+		asm.ldur_x_r_r_i9(PARAM1, Regs.SP, 0);	// infostyle
+		asm.ldur_x_r_r_i9(PARAM2, Regs.SP, 16);	// token
+		asm.movd_r_u16(SYSNUM, SYS_sigreturn);
+		asm.svc80();
+		asm_exit_code(-1);			// sigreturn does not return on success
 	}
+	// Install {handler} for {signo} with sigaction(). Darwin's struct __sigaction is
+	//   [0]: sa_handler, [8]: sa_tramp, [16]: sa_mask (32 bits), [20]: sa_flags (32 bits)
+	// and the kernel enters sa_tramp, not sa_handler. The handlers installed here are fatal
+	// stubs that ignore their arguments and exit, so the handler serves as its own trampoline.
 	def genSigHandlerInstall(signo: int, handler: Addr) {
-		// Not implemented: explicit traps (e.g. null checks via SIGSEGV) will not be caught.
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 32, 0); // 16-byte stack alignment
+		codegen.emitPoolLoad(Arm64Regs.R9, handler);
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 0);	// sa_handler
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 8);	// sa_tramp
+		asm.movq_r_u16(Arm64Regs.R9, 0);
+		asm.movkq_r_i16_u2(Arm64Regs.R9, SA_SIGINFO, 2);	// sa_flags in the upper half
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 16);	// sa_mask = 0, sa_flags
+		asm.movd_r_u16(PARAM0, u16.view(signo));
+		asm.addq_r_r_u12_u1(PARAM1, Regs.SP, 0, 0);	// &sigaction
+		asm.movq_r_u16(PARAM2, 0);			// no old sigaction
+		asm.movd_r_u16(SYSNUM, SYS_sigaction);
+		asm.svc80();
+		asm.addq_r_r_u12_u1(Regs.SP, Regs.SP, 32, 0);
 	}
 	def genFatalStub(ex: string, addr: Addr) {
 		w.bind(addr);
