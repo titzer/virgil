@@ -86,15 +86,82 @@ class MachO_ChainedFixupsCmd extends MachO_LoadCmd {
 	}
 }
 
-// dyld_chained_fixups_header with no imports and no fixups in any segment.
+// dyld_chained_fixups_header with no imports and rebase chains for absolute pointers.
+// A pointer slot holds (target - image base) in its low 36 bits and the distance to the
+// next slot in its page, in 4-byte units, in bits 51-62. dyld adds the load slide.
 component MachODyldFixups {
-	// Header (7 words), then seg_count and one starts offset per segment.
-	def size(nsegs: int) -> int {
-		return 28 + 4 + 4 * nsegs;
+	def PAGE_SIZE = 16384;
+	def POINTER_FORMAT_64 = 2;	// DYLD_CHAINED_PTR_64
+	def NO_PAGE = 0xFFFF;		// DYLD_CHAINED_PTR_START_NONE
+	def HEADER_SIZE = 28;		// seven 32-bit words
+	def SEGMENT_STARTS_FIXED = 22;	// size..page_count of dyld_chain_starts_in_segment
+
+	private def align8(x: int) -> int {
+		return (x + 7) / 8 * 8;
 	}
-	def write(w: DataWriter, nsegs: int) {
-		var starts = 28;
-		var imports = starts + 4 + 4 * nsegs;
+	// Size of the fixup data. {pages[i]} is the number of pages of segment i that hold
+	// rebases, or 0 when segment i has none.
+	def size(pages: Array<int>) -> int {
+		var total = HEADER_SIZE + 4 + 4 * pages.length;
+		for (i < pages.length) {
+			if (pages[i] > 0) total += align8(SEGMENT_STARTS_FIXED + 2 * pages[i]);
+		}
+		return total;
+	}
+	// Copy of {slots} sorted by slot address (insertion sort; slot counts are small).
+	def sorted(slots: Vector<(long, int, long)>) -> Vector<(long, int, long)> {
+		var out = Vector<(long, int, long)>.new();
+		for (i < slots.length) {
+			var s = slots.get(i);
+			var j = out.length;
+			out.put(s);
+			while (j > 0 && out.get(j - 1).0 > s.0) {
+				out.set(j, out.get(j - 1));
+				j--;
+			}
+			out.set(j, s);
+		}
+		return out;
+	}
+	// Writes the fixup data at the writer's position. {segs[i]} is segment i, or null when
+	// it has no rebases. The slots in {slots} (sorted by address) are rewritten in place.
+	def write(w: MachDataWriter, base: long, segs: Array<MachO_SegmentLoad>, slots: Vector<(long, int, long)>) {
+		var nsegs = segs.length;
+		var pages = Array<int>.new(nsegs);
+		for (i < nsegs) if (segs[i] != null) pages[i] = int.!(segs[i].vmsize / PAGE_SIZE);
+		var here = w.pos;
+		// rewrite each segment's slots as chained pointers
+		for (i < nsegs) {
+			var s = segs[i];
+			if (s == null) continue;
+			for (k < slots.length) {
+				var addr = slots[k].0;
+				if (addr < s.vmaddr || addr >= s.vmaddr + s.vmsize) continue;
+				var next = 0L;
+				if (k + 1 < slots.length) {
+					var naddr = slots[k + 1].0;
+					var samePage = naddr < s.vmaddr + s.vmsize &&
+						(naddr - s.vmaddr) / PAGE_SIZE == (addr - s.vmaddr) / PAGE_SIZE;
+					if (samePage) next = (naddr - addr) / 4;
+				}
+				var target = slots[k].2 - base;
+				w.at(slots[k].1);
+				w.put_b64(target | (next << 51));
+			}
+		}
+		w.at(here);
+		// the chain starts: one per segment, then one per page
+		var n = nsegs;
+		var seg_info = Array<int>.new(n);
+		var cursor = 4 + 4 * n;	// from the start of seg_count
+		for (i < n) {
+			if (pages[i] > 0) {
+				seg_info[i] = cursor;
+				cursor += align8(SEGMENT_STARTS_FIXED + 2 * pages[i]);
+			}
+		}
+		var starts = HEADER_SIZE;
+		var imports = starts + cursor;
 		w.put_b32(0);			// fixups_version
 		w.put_b32(starts);		// starts_offset
 		w.put_b32(imports);		// imports_offset
@@ -102,7 +169,31 @@ component MachODyldFixups {
 		w.put_b32(0);			// imports_count
 		w.put_b32(1);			// imports_format: DYLD_CHAINED_IMPORT
 		w.put_b32(0);			// symbols_format
-		w.put_b32(nsegs);		// seg_count
-		for (i < nsegs) w.put_b32(0);	// no fixups in this segment
+		w.put_b32(n);			// seg_count
+		for (i < n) w.put_b32(seg_info[i]);
+		for (i < n) {
+			if (pages[i] == 0) continue;
+			writeSegmentStarts(w, base, segs[i], pages[i], slots);
+		}
+	}
+	// dyld_chain_starts_in_segment for one segment: the first rebase offset of each page.
+	private def writeSegmentStarts(w: MachDataWriter, base: long, s: MachO_SegmentLoad, npages: int, slots: Vector<(long, int, long)>) {
+		var size = align8(SEGMENT_STARTS_FIXED + 2 * npages);
+		var first = Array<int>.new(npages);
+		for (p < npages) first[p] = NO_PAGE;
+		for (k < slots.length) {
+			var addr = slots[k].0;
+			if (addr < s.vmaddr || addr >= s.vmaddr + s.vmsize) continue;
+			var p = int.!((addr - s.vmaddr) / PAGE_SIZE);
+			if (first[p] == NO_PAGE) first[p] = int.!((addr - s.vmaddr) % PAGE_SIZE);
+		}
+		w.put_b32(size);
+		w.put_b16(PAGE_SIZE);
+		w.put_b16(POINTER_FORMAT_64);
+		w.put_b64(s.vmaddr - base);	// segment offset from the image base
+		w.put_b32(0);			// max_valid_pointer: not 32-bit
+		w.put_b16(npages);
+		for (p < npages) w.put_b16(first[p]);
+		w.zeroN(size - SEGMENT_STARTS_FIXED - 2 * npages);
 	}
 }
