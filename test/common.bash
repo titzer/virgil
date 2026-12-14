@@ -451,6 +451,8 @@ function compile_aeneas() {
     if [ -z "$HEAP_SIZE" ]; then
 	case "$target" in
 	    x86-linux|x86-darwin) HEAP_SIZE="-heap-size=800m" ;;
+	    # the heap is part of the image, which must stay below the arm64 dyld shared region
+	    arm64-darwin) HEAP_SIZE="-heap-size=1000m" ;;
 	    *) HEAP_SIZE="-heap-size=2000m" ;;
 	esac
     fi
