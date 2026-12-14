@@ -20,7 +20,8 @@ NORM='[0;00m'
 
 # Set up the test output directory.
 SUITE=$1
-export VIRGIL_TEST_OUT=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}
+TMP_DIR=${TMPDIR:-/tmp}
+export VIRGIL_TEST_OUT=${TMP_DIR%/}/$USER/virgil-test${CI_DIR:+/$CI_DIR}
 OUT=$VIRGIL_TEST_OUT/$SUITE
 mkdir -p $OUT
 
