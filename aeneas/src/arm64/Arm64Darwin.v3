@@ -88,8 +88,6 @@ class Arm64DarwinTarget extends DarwinTarget {
 		if (size < pageAlign.size) w.skipN(pageAlign.size - size); // MacOS requires >= one page
 		rt.recordCodeEnd(w.addr_end());
 		mach.reserveRuntimeCode(w);
-		mach.layoutMeta(w);
-		mach.layoutRuntime(w);
 		cs.filesize = w.end();
 		cs.vmsize = pageAlign.alignUp_i32(cs.filesize);
 		cs.fileoff = 0;
@@ -125,6 +123,10 @@ class Arm64DarwinTarget extends DarwinTarget {
 		w.align(mach.data.addressSize);
 		ds.vmaddr = w.endPageAddr();
 		ds.fileoff = w.end();
+		// Metadata and runtime tables hold absolute addresses, which dyld can only rebase
+		// in a writable segment, so they are laid out in __DATA rather than __TEXT.
+		mach.layoutMeta(w);
+		mach.layoutRuntime(w);
 		mach.layoutData(w);
 		rt.addHeapPointers(w);
 		ds.filesize = w.end() - ds.fileoff;
@@ -169,6 +171,11 @@ class Arm64DarwinTarget extends DarwinTarget {
 		// write the fixup data and the signature, each at its page or 16-byte offset
 		w.atEnd();
 		if (w.end() < fixOff) w.skipN(fixOff - w.end());
+		// Rebase only pointers stored in __DATA: __TEXT is read-only and cannot be fixed up by dyld.
+		for (k < mach.absSlots.length) {
+			var s = mach.absSlots.get(k);
+			if (s.0 >= ds.vmaddr) w.absSlots.put(s);
+		}
 		for (k < w.absSlots.length) {
 			if (w.absSlots.get(k).0 % 8 != 0) mach.fail("arm64-darwin: unaligned absolute pointer");
 		}
@@ -200,10 +207,34 @@ class Arm64DarwinBackend extends Arm64Backend {
 	def SYS_exit: u16 = 1;
 	def SYS_write: u16 = 4;
 
+	// Store argc from X0 at [SP] before anything can clobber X0. genTestInputs reads argc
+	// from [SP] (as on Linux), so the slot must hold it when the test inputs are loaded.
+	def genMainInit(frame: MachFrame) {
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 16, 0);
+		asm.strd_r_r_i9(Arm64Regs.R0, Regs.SP, 0);
+		if (mach.runtime.ri_init >= 0) return genRiInit();
+		if (test) return genSigInstalls();
+	}
+
+	// dyld enters LC_MAIN like main(argc, argv, envp, apple): argc is in X0 and argv in X1,
+	// and SP does not point at argc as it does on the Linux process stack. Save both before
+	// the parameter registers are overwritten.
+	def riInitArgs(thisReg: Arm64Gpr, argcReg: Arm64Gpr, argvReg: Arm64Gpr, envpReg: Arm64Gpr) {
+		asm.movq_r_r(Arm64Regs.R9, Arm64Regs.R0);
+		asm.movq_r_r(Arm64Regs.R10, Arm64Regs.R1);
+		asm.movq_r_u16(thisReg, 0); // "this" = null
+		asm.movq_r_r(argcReg, Arm64Regs.R9);
+		asm.movq_r_r(argvReg, Arm64Regs.R10);
+		asm.movq_r_u16(envpReg, 0);
+	}
+
 	new(compiler: Compiler, prog: Program, mach: MachProgram, w: MachDataWriter, dwarf: Dwarf,
 		test: bool) super(compiler, prog, mach, w, dwarf, test) {
 		// the image is position independent, so addresses are formed PC-relatively
 		codegen.pcRelativeAddresses = true;
+		codegen.darwinSyscalls = true;
+		codegen.kernelParamRegs = Arm64Common.DARWIN_KERNEL_PARAM_REGS;
+		codegen.kernelRetRegs = Arm64Common.DARWIN_KERNEL_RETURN_REGS;
 	}
 
 	def asm_exit_r(r: Arm64Gpr) {
@@ -219,6 +250,8 @@ class Arm64DarwinBackend extends Arm64Backend {
 	def genTestOutput(main: IrMethod, frame: MachFrame) {
 		// output the return register as a 4-byte integer to stdout
 		var gpr = loc_gpr(frame, frame.conv.callerRet(0));
+		// SP starts at the very top of the stack segment, so reserve the slot below it first
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 16, 0);
 		asm.strd_r_r_i9(gpr, Regs.SP, 0);
 		asm.movd_r_u16(PARAM0, 1);			// stdout
 		asm.addq_r_r_u12_u1(PARAM1, Regs.SP, 0, 0);	// integer is on stack
@@ -227,8 +260,8 @@ class Arm64DarwinBackend extends Arm64Backend {
 		asm.svc80();
 	}
 	def genSignalHandlerStub() {
-		// Signal handling is not implemented for this target yet.
-		if (mach.runtime.getRiSignal() != null) mach.fail("arm64-darwin: signal handlers not implemented");
+		// Signal handling is not implemented for this target yet: the runtime's RiOs
+		// installs no handlers, so no signal stub is needed.
 	}
 	def genSigHandlerInstall(signo: int, handler: Addr) {
 		// Not implemented: explicit traps (e.g. null checks via SIGSEGV) will not be caught.
