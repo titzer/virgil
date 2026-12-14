@@ -98,14 +98,6 @@ case "$AENEAS_TEST" in
 	;;
 esac
 
-# The stable compiler predates the arm64-darwin runtime and cannot build the compiler for
-# that host, so test with the current compiler there until stable is updated.
-if [ "$TEST_HOST" = "arm64-darwin" ] && [ "$TEST_BOOTSTRAP" != 0 ]; then
-    echo "note: skipping stable bootstrap for arm64-darwin (stable predates the target)"
-    TEST_BOOTSTRAP=0
-    TEST_CURRENT=1
-fi
-
 if [ $# != 0 ]; then
     TEST_DIRS="$@"
 else
@@ -204,10 +196,6 @@ if [ "$TEST_CURRENT" != 0 ]; then
 	# Didn't compile or test the bootstrap compiler yet.
 	# Compile the bootstrap compiler with stable, and then recompile with bootstrap.
 	HOST_V3C=$V3C_STABLE
-	if [ "$TEST_HOST" = "arm64-darwin" ]; then
-	    # stable cannot build for arm64-darwin: use the current compiler built from this tree
-	    HOST_V3C=$VIRGIL_LOC/bin/current/x86-64-darwin/Aeneas
-	fi
 	V3C_OPTS="$STABLE_V3C_OPTS" compile_aeneas $HOST_V3C $VIRGIL_TEST_OUT/aeneas/bootstrap $TEST_HOST
 	fail_fast
 	BOOTSTRAP_V3C=$VIRGIL_TEST_OUT/aeneas/bootstrap/$TEST_HOST/Aeneas
