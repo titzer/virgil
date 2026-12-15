@@ -69,6 +69,7 @@ def I_SYSCALL		= 0x78;
 def I_RETTO		= 0x79;
 def I_SYSCALL_FLAGS	= 0x7A;
 def I_KILL_REGS		= 0x80;
+def I_ALLOC		= 0x81;
 
 def I_QD_DIFF = I_ADDQ - I_ADDD; // Used to compute 64-bit opcode from 32-bit opcode
 
@@ -114,6 +115,7 @@ class SsaX86_64Gen extends SsaMachGen {
 	def asm: X86_64MacroAssembler;
 	def m = SsaInstrMatcher.new();
 	def dwarf: Dwarf;
+	def deferredCalls = Vector<X86_64DeferredCall>.new();
 
 	new(context: SsaContext, mach: MachProgram, regSet: MachRegSet, asm, w: MachDataWriter, dwarf) super(context, mach, regSet, w) {
 		if (dwarf != null) dwarf.context = context;
@@ -527,7 +529,16 @@ class SsaX86_64Gen extends SsaMachGen {
 		emit1(ArchInstrs.FLAG_NO_GAP | I_SETC | encodeCond(X86_64Conds.Z), dfnReg(app));
 	}
 	def visitAlloc(opcode: Opcode.Alloc) {
-		if (mach.allocStub != null) {
+		if (mach.allocSlowStub != null && context.shouldUseGlobalRegAlloc()) {
+			// inline the fast path; references stay in registers across the slow path
+			dfnFixed(app, Regs.RAX);
+			regmap();
+			var size = app.input0();
+			if (SsaConst.?(size)) useImm(SsaConst.!(size).val);
+			else useFixed(size, Regs.NOT_RAX);
+			useExSource(null, app.source);
+			emitN(I_ALLOC);
+		} else if (mach.allocStub != null) {
 			// generate a call to the allocation stub
 			dfnFixed(app, Regs.RAX); // TODO: manual calling convention
 			kill(Regs.ALL);
@@ -1430,7 +1441,7 @@ class SsaX86_64Gen extends SsaMachGen {
 							target = true;
 							break;
 						}
-						RefMap(lp, o) => {
+						RefMap(lp, o, regMap) => {
 							livepoint = lp;
 							outgoing = o;
 						}
@@ -1494,6 +1505,32 @@ class SsaX86_64Gen extends SsaMachGen {
 				asm.movq_r_r(X86_64Regs.RSP, X86_64Regs.RBX);
 				asm.ret();
 			}
+			I_ALLOC => {
+				// rax = [cur]; r15 = rax + size; if (r15 > [end]) slow; [cur] = r15
+				var scratch = Regs.toGpr(Regs.SCRATCH_GPR), rax = X86_64Regs.RAX;
+				var cur = X86_64AddrRef.new(null, null, 1, CiRuntimeModule.HEAP_CUR_LOC, true);
+				var end = X86_64AddrRef.new(null, null, 1, CiRuntimeModule.HEAP_END_LOC, true);
+				var d = X86_64DeferredCall.new(asm.newLabel(), mach.allocSlowStub, getSource(a));
+				d.hasArg = true;
+				for (o in a) match (o) {
+					RefMap(l, outgoing, regMap) => d.livepoint = l;
+					Immediate(val) => d.argImm = Int.unbox(val);
+					Use(vreg, assignment) => d.argReg = loc_r(assignment);
+					_ => ;
+				}
+				asm.movq_r_m(rax, cur);
+				if (d.argReg != null) {
+					asm.movd_r_r(scratch, d.argReg);
+					asm.add_r_r(scratch, rax);
+				} else {
+					asm.lea(scratch, rax.plus(d.argImm));
+				}
+				asm.cmp_r_m(scratch, end);
+				if (CLOptions.RT_TEST_GC.get()) asm.jmp_rel_far(d.label);
+				else asm.jc_rel_far(X86_64Conds.A, d.label);
+				asm.movq_m_r(cur, scratch);
+				deferCall(d);
+			}
 			I_KILL_REGS => {
 				for (i in regSet.regSets[X86_64RegSet.GPR_CLASS]) {
 					asm.movq_r_i(loc_r(i), 0);
@@ -1505,6 +1542,36 @@ class SsaX86_64Gen extends SsaMachGen {
 			}
 			_ => return invalidOpcode(opcode);
 		}
+	}
+	// Defers {d} to the end of the method, returning to the current position.
+	def deferCall(d: X86_64DeferredCall) {
+		d.ret = asm.pos();
+		deferredCalls.put(d);
+	}
+	// Emits each deferred call: the argument, if any, goes in the upper half of the scratch register
+	// and the register map in the lower half, for a stub that saves all registers.
+	def assembleDeferred() {
+		var scratch = Regs.toGpr(Regs.SCRATCH_GPR);
+		for (i < deferredCalls.length) {
+			var d = deferredCalls[i], bits = if(d.livepoint >= 0, regMap(d.livepoint));
+			asm.bind(d.label);
+			if (d.hasArg) {
+				if (d.argReg != null) asm.movd_r_r(scratch, d.argReg);
+				else asm.movd_r_i(scratch, d.argImm);
+				asm.shl_r_i(scratch, 32);
+				if (bits != 0) asm.or_r_i(scratch, bits);
+			} else {
+				asm.movd_r_i(scratch, bits);
+			}
+			asm.callr_v3(d.stub);
+			if (d.livepoint >= 0 && mach.runtime.gc != null) {
+				var off = asm.mw.offset();
+				var entry = buildStackMap(off, null, d.livepoint);
+				if (entry >= 0) mach.runtime.gc.recordStackRefMap(off, d.source, entry);
+			}
+			asm.jmp_rel(d.ret - asm.pos());
+		}
+		deferredCalls.length = 0;
 	}
 	def recordReturnSource(a: Array<Operand>) {
 		if (rtsrc == null) return;
@@ -1793,6 +1860,7 @@ class X86InstrBuffer extends ArchInstrBuffer {
 			I_SYSCALL_FLAGS => name = "syscall.flags";
 			I_RETTO => name = ".retto";
 			I_KILL_REGS => name = ".kill";
+			I_ALLOC => name = ".alloc";
 			_ => {
 				return putSimpleInstr(indent, i);
 			}
@@ -1873,4 +1941,12 @@ class X86_64CondPair(cond1: X86_64Cond, and: bool, cond2: X86_64Cond) {
 		if (cond2 != null) return X86_64CondPair.new(cond1.negate, !and, cond2.negate);
 		return X86_64CondPair.new(cond1.negate, false, null);
 	}
+}
+// A call from the end of a method to a stub that saves all registers, returning to {ret}.
+class X86_64DeferredCall(label: X86_64Label, stub: Addr, source: Source) {
+	var ret: int;
+	var livepoint = -1;		// register map of the references live across the call
+	var hasArg: bool;		// an argument in {argReg}, or {argImm} if null
+	var argReg: X86_64Gpr;
+	var argImm: int;
 }
