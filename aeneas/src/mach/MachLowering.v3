@@ -293,8 +293,11 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 	var barriers: Array<IrSpec>;		// the runtime's write barriers by WriteBarrierKind, if any
 	var barrierActive: bool;		// whether the current method gets barriers
 	def barrierCalls = Vector<(SsaApplyOp, IrSpec)>.new();
+	var safepoints: bool;			// whether to insert safepoint polls
+	var hasCalls: bool;			// whether the current method makes calls after lowering
 	def doMethod(method: IrMethod) {
 		context.enterMethod(method);
+		hasCalls = false;
 		// The barriers' own components are not instrumented, so a barrier cannot recurse.
 		barrierActive = barriers != null;
 		if (barriers != null) for (b in barriers) if (b != null && method.receiver == b.receiver) barrierActive = false;
@@ -1041,6 +1044,11 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 		if (hasThreadRegister()) normId(app);
 		else map1(app, context.graph.nop());
 	}
+	// An explicit {CiRuntime.safepoint()} polls only when safepoints are enabled.
+	def visitSafepointPoll(opcode: Opcode.SafepointPoll) {
+		if (safepoints) normId(app);
+		else map1(app, context.graph.nop());
+	}
 	def hasThreadRegister() -> bool {
 		return mach.runtime != null && mach.runtime.typeCon.threadRegister;
 	}
@@ -1614,7 +1622,7 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 			var func = context.graph.valConst(funcRep.machType, getCodeAddress(methodRef));
 			var op = Opcode.CallAddress(funcRep).op(); // XXX: cache
 			def machReceiverType = mach.machType(MachModule.getAnyRefType());
-			return apply(op, [func, context.graph.nullConst(machReceiverType), size]);
+			return applyCall(op, [func, context.graph.nullConst(machReceiverType), size]);
 		} else {
 			return apply(Opcode.Alloc(mtype).op(), [size]);
 		}
@@ -2123,10 +2131,14 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 
 	def call(i_old: SsaApplyOp, funcRep: Mach_FuncRep, args: Array<SsaInstr>) {
 		if (ssa.end()) return;
-		var i_new = apply(Opcode.CallAddress(funcRep).op(), args);
+		var i_new = applyCall(Opcode.CallAddress(funcRep).op(), args);
 		i_new.facts = i_new.facts | i_old.facts;
 		var tn = normType(i_old.op.sig.returnType());
 		mapMultiReturn(i_old, i_new, tn);
+	}
+	def applyCall(op: Operator, args: Array<SsaInstr>) -> SsaInstr {
+		hasCalls = true;
+		return apply(op, args);
 	}
 	def apply(op: Operator, args: Array<SsaInstr>) -> SsaInstr {
 		return ssa.addApply(ssa.source, op, args);
@@ -2306,7 +2318,7 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 		var funcRep = mach.funcRep(spec);
 		var func = context.graph.valConst(funcRep.machType, getCodeAddress(spec));
 		var receiver = context.graph.nullConst(funcRep.paramTypes[0]);
-		var call = apply(Opcode.CallAddress(funcRep).op(), [func, receiver, obj, slot, val]);
+		var call = applyCall(Opcode.CallAddress(funcRep).op(), [func, receiver, obj, slot, val]);
 		if (spec.asMethod().flags.M_INLINE) barrierCalls.put((SsaApplyOp.!(call), spec));
 	}
 	// Inline the barrier calls made while lowering the current method.
@@ -2316,6 +2328,18 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 			SsaInliner.new(context, t.0, t.1).inline();
 		}
 		barrierCalls.length = 0;
+	}
+	// Insert a safepoint poll at the entry of {m} if it makes calls, so that every thread
+	// reaches a safepoint in bounded time, even in recursion; loops poll from VstSsaGen.
+	def insertSafepoints(m: IrMethod) {
+		if (!safepoints || !hasCalls || m.ssa == null || m.source == null) return; // generated stubs don't poll
+		// The runtime's safepoint routine runs with the poll byte still set until it clears it.
+		if (m.receiver == mach.runtime.riRuntimeType) return;
+		var token = m.source.token, source = Source.new(m.source, token.beginLine, token.beginColumn, null, null);
+		var first = context.graph.startBlock.next;
+		while (SsaPhi.?(first)) first = first.next;
+		SsaApplyOp.new(source, Opcode.SafepointPoll.op(), Ssa.NO_INSTRS).insertBefore(first);
+		context.printSsa("Safepoints");
 	}
 	def isNonTrivialStore(init: bool, v: SsaInstr) -> bool {
 		if (init) {
