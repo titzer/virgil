@@ -8,7 +8,7 @@
 # given as V3C_OPTS, the defaults, the combination, then the test's .flags, so
 # a test overrides a flag with e.g. -rt.gc=false.
 CIRT_DEFAULTS=${CIRT_DEFAULTS:-"-heap-size=1m -stack-size=1m"}
-CIRT_FLAGS=${CIRT_FLAGS:-"-rt.fp -rt.threads -rt.gc -rt.test-gc -rt.fastpath-alloc"}
+CIRT_FLAGS=${CIRT_FLAGS:-"-rt.fp -rt.threads -rt.safepoints -rt.gc -rt.test-gc -rt.fastpath-alloc"}
 
 function combinations() {
     local result=("")
