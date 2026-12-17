@@ -294,6 +294,7 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 	var barrierActive: bool;		// whether the current method gets barriers
 	def barrierCalls = Vector<(SsaApplyOp, IrSpec)>.new();
 	var safepoints: bool;			// whether to insert safepoint polls
+	var tlab: bool;				// whether to allocate from the thread's buffer
 	var hasCalls: bool;			// whether the current method makes calls after lowering
 	def doMethod(method: IrMethod) {
 		context.enterMethod(method);
@@ -1616,6 +1617,7 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 		return narr;
 	}
 	def genAlloc(mtype: Type, size: SsaInstr) -> SsaInstr {
+		if (tlab) return genTlabAlloc(size);
 		if (context.compiler.IrAlloc) {
 			var m = genAllocMethod(Int.TYPE);
 			var methodRef = IrSpec.new(m.receiver, TypeUtil.NO_TYPES, m);
@@ -1627,6 +1629,39 @@ class MachLowering(mach: MachProgram, compiler: Compiler, config: MachLoweringCo
 		} else {
 			return apply(Opcode.Alloc(mtype).op(), [size]);
 		}
+	}
+	// Bump-allocates {size} bytes from the thread's buffer, whose pointer and limit follow the
+	// safepoint word, or calls RiRuntime.allocSlow, which must not itself allocate.
+	def genTlabAlloc(size: SsaInstr) -> SsaInstr {
+		var ptr = mach.data.ptrType, refType = mach.machType(MachModule.getAnyRefType());
+		var curOffset = mach.data.addressSize, endOffset = 2 * mach.data.addressSize;
+		var tp = apply(Opcode.GetThreadPointer(ptr).op(), Ssa.NO_INSTRS);
+		var cur = ptrLoad(ptr, tp, curOffset);
+		var next = apply(Opcode.PtrAdd(ptr, Int.TYPE).op(), [cur, size]);
+		var end = ptrLoad(ptr, tp, endOffset);
+		var fits = apply(Opcode.PtrLteq(ptr).op(), [next, end]);
+		var split = SsaBlockSplit.new(context, ssa);
+		ssa = split.addIf(fits);
+		ptrStore(ptr, tp, curOffset, next);
+		ssa = split.addElse();
+		var i_slow = genAllocSlowCall(size);
+		ssa = split.finish();
+		var phi = split.addPhi(refType, [cur, i_slow]);
+		// the new blocks are already lowered; lowering resumes after the merge
+		for (e in phi.inputs) id(e.dest);
+		id(phi);
+		ssa.setPrev(phi);
+		return phi;
+	}
+	// Calls RiRuntime.allocSlow(size), typing its result as a reference so that stack maps track it.
+	def genAllocSlowCall(size: SsaInstr) -> SsaInstr {
+		var spec = mach.runtime.getRiAllocSlow();
+		var fr = mach.funcRep(spec), refType = mach.machType(MachModule.getAnyRefType());
+		var rep = Mach_FuncRep.new(fr.origType, fr.machType, fr.paramTypes, [refType]);
+		rep.callConv = fr.callConv;
+		var func = context.graph.valConst(fr.machType, getCodeAddress(spec));
+		var receiver = context.graph.nullConst(fr.paramTypes[0]);
+		return applyCall(Opcode.CallAddress(rep).op(), [func, receiver, size]);
 	}
 	def genArrayInit(i_old: SsaApplyOp, arrayType: ArrayType) -> SsaInstr {
 		var offset = mach.getArrayElemOffset(arrayType, 0), scale = mach.getArrayElemScale(arrayType);
