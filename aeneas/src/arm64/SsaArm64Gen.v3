@@ -599,13 +599,13 @@ class SsaArm64Gen extends SsaMachGen {
 		var rv = getProjections(app);
 		for (i < rv.length) {
 			var r = rv[i];
-			if (r != null) dfnFixed(r, Arm64Common.KERNEL_RETURN_REGS[i]);
+			if (r != null) dfnFixed(r, kernelRetRegs[i]);
 		}
 		kill(MRegs.ALL);
 		kill(MRegs.SCRATCH);
 		var inputs = app.inputs;
 		for (i < inputs.length) {
-			useFixed(inputs[i].dest, Arm64Common.KERNEL_PARAM_REGS[i]);
+			useFixed(inputs[i].dest, kernelParamRegs[i]);
 		}
 		emitN(I_SYSCALL);
 	}
@@ -672,7 +672,7 @@ class SsaArm64Gen extends SsaMachGen {
 		var code: byte = if(regClass == RegClass.F32, I_FMOVS, I_FMOVD);
 		if (regSet.isStack(dst.constraint)) {
 			if (regSet.isStack(src.constraint)) {
-				var tmp = MRegs.FLOAT_CONST_GPR;
+				var tmp = floatConstGpr;
 				emit2(makeOpcode(I_MOVRQ, AM_R_OP, ARG_NONE, ARG_NONE), putOperand(Operand.Def(null, tmp)), putOperand(src));
 				emit2(makeOpcode(I_MOVRQ, AM_OP_R, ARG_NONE, ARG_NONE), putOperand(dst), putOperand(Operand.Use(null, tmp)));
 			} else {
@@ -752,17 +752,58 @@ class SsaArm64Gen extends SsaMachGen {
 		w.recordPatch(PatchKind.ARM64_REL_IMM26, addr, w.pos - 4);
 	}
 	// Emit LDR Xreg, [PC, #pool_offset] to load a 64-bit address from the constant pool.
+	// When set, addresses are formed PC-relatively (adrp + add) instead of loaded from the
+	// constant pool. Position-independent images need this: pool slots holding absolute
+	// addresses would have to live in writable memory for dyld to rebase them.
+	var pcRelativeAddresses = false;
+	// Extra scratch GPR, besides R16/R17, used for float constants, float stack-to-stack moves
+	// and switch jump tables. Not allocatable.
+	var floatConstGpr: byte = MRegs.FLOAT_CONST_GPR;
+	// System calls: register convention and trap instruction. Linux uses X8 and svc #0;
+	// Darwin uses X16 and svc #0x80 (see Arm64Common.DARWIN_KERNEL_PARAM_REGS).
+	var darwinSyscalls = false;
+	var kernelParamRegs = Arm64Common.KERNEL_PARAM_REGS;
+	var kernelRetRegs = Arm64Common.KERNEL_RETURN_REGS;
+
 	def emitPoolLoad(reg: Arm64Gpr, targetAddr: Addr) {
+		if (pcRelativeAddresses) {
+			// a fixed numeric address is not in the image, so it does not move with it
+			if (targetAddr.isFixed()) return emitMovImm64(reg, mach.absolute(targetAddr));
+			// A runtime address (e.g. HEAP_END, the stack, the exception region) may lie more
+			// than 4GB from the code, beyond ADRP's reach: load it from a data slot instead.
+			// The allocation pointers are data slots themselves and stay direct.
+			if (CiRuntime_Address.?(targetAddr) && !isNearRuntimeAddr(targetAddr)) {
+				var slot = mach.getAddrSlot(targetAddr);
+				asm.adrp_r(reg);
+				w.recordPatch(PatchKind.ARM64_ADRP_PAGE21, slot, w.pos - 4);
+				asm.addq_r_r_u12_u1(reg, reg, 0, 0);
+				w.recordPatch(PatchKind.ARM64_ADD_PAGEOFF12, slot, w.pos - 4);
+				asm.ldur_x_r_r_i9(reg, reg, 0);
+				return;
+			}
+			asm.adrp_r(reg);
+			w.recordPatch(PatchKind.ARM64_ADRP_PAGE21, targetAddr, w.pos - 4);
+			asm.addq_r_r_u12_u1(reg, reg, 0, 0);
+			w.recordPatch(PatchKind.ARM64_ADD_PAGEOFF12, targetAddr, w.pos - 4);
+			return;
+		}
 		var slot = Addr.new(mach.codeRegion, null, 0);
 		poolSlots.put(slot);
 		poolTargets.put(targetAddr);
 		asm.ldrliteralq_r_i19(reg, 0); // placeholder offset; patched at flushPool
 		w.recordPatch(PatchKind.ARM64_REL_IMM19, slot, w.pos - 4);
 	}
+	// Runtime addresses that are slots in the data segment, near the code.
+	private def isNearRuntimeAddr(a: Addr) -> bool {
+		def C: CiRuntimeModule;
+		return a == C.HEAP_CUR_LOC || a == C.HEAP_END_LOC || a == C.SHADOW_STACK_START_PTR
+			|| a == C.SHADOW_STACK_CUR_PTR || a == C.SHADOW_STACK_END_PTR;
+	}
 	// Emit pool data after method code and patch all LDR literal offsets.
 	def flushPool() {
 		for (i < poolSlots.length) {
 			var slot = poolSlots[i], target = poolTargets[i];
+			w.align(8); // 64-bit slots must be 8-byte aligned for dyld rebases
 			w.bind(slot); // sets slot.absolute = current w position
 			w.recordPatch(PatchKind.ABS_64, target, w.pos);
 			w.put_b64(0); // placeholder; filled by ABS_64 patch
@@ -789,7 +830,7 @@ class SsaArm64Gen extends SsaMachGen {
 	def genMoveConstStack(val: SsaConst, dst: Operand.Def, regClass: RegClass) {
 		match (regClass) {
 			F32, F64 => {
-				var tmp = MRegs.FLOAT_CONST_GPR;
+				var tmp = floatConstGpr;
 				emit2(makeOpcode(I_MOVK, AM_R, ARG_NONE, ARG_NONE),
 					putOperand(Operand.Def(null, tmp)), putOperand(Operand.Immediate(val.val)));
 				emit2(makeOpcode(I_MOVRQ, AM_OP_R, ARG_NONE, ARG_NONE),
@@ -944,7 +985,12 @@ class SsaArm64Gen extends SsaMachGen {
 						asm.movq_r_r(reg, Regs.R17);
 					}
 					I_SYSCALL => {
-						asm.svc();
+						if (darwinSyscalls) {
+							asm.svc80();			// svc #0x80
+							asm.csetq_r_cond(Regs.R2, Arm64Conds.CS); // error flag: carry set
+						} else {
+							asm.svc();
+						}
 					}
 					_ => invalidOpcode(opcode);
 				}
@@ -1266,7 +1312,7 @@ class SsaArm64Gen extends SsaMachGen {
 	// Assemble a float constant: materialize the bits in the float-constant scratch
 	// GPR and move them into the FP register.
 	def assemble_fconst(rd: Arm64Sfr, val: Val, is64: bool) {
-		var tmp = Regs.R18;
+		var tmp = MRegs.toGpr(floatConstGpr);
 		if (is64) {
 			var bits: long;
 			match (val) {
@@ -1492,14 +1538,15 @@ class SsaArm64Gen extends SsaMachGen {
 		for (k < numCases) cases[k] = toLabel(a[k + 1]);
 		jumpTableAdrPos.put(asm.pos());
 		jumpTableCases.put(cases);
-		// r16 = table base; r18 = entry; r16 = base + entry. The key is zero-extended
+		// r16 = table base; tmp = entry; r16 = base + entry. The key is zero-extended
 		// from 32 bits (UXTW), matching the 32-bit bounds check above. r17 must be
 		// left alone: it holds the target of an indirect call from before the
 		// arguments are evaluated until the BLR, so it stays live across any calls
 		// made in between -- including into runtime code that reaches this switch.
 		asm.adr_r_i21(Regs.R16, 0); // placeholder offset; patched at flushJumpTables
-		asm.ldrd_r_r_r_ex_u1(Regs.R18, Regs.R16, rkey, MemRegExtend.UXTW, 1);
-		asm.addq_r_r_r_ex_u3(Regs.R16, Regs.R16, Regs.R18, DataRegExtend.SXTW, 0);
+		var tmp = MRegs.toGpr(floatConstGpr);
+		asm.ldrd_r_r_r_ex_u1(tmp, Regs.R16, rkey, MemRegExtend.UXTW, 1);
+		asm.addq_r_r_r_ex_u3(Regs.R16, Regs.R16, tmp, DataRegExtend.SXTW, 0);
 		asm.br(Regs.R16);
 	}
 	// Emit the jump tables for this method and patch each ADR to point at its table.
