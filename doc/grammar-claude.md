@@ -36,13 +36,13 @@ ToplevelDecl ::= Anns
     | 'private'? 'component'          id Members
     | 'private'? 'thread' 'component' id Members
     | 'private'? 'type'               VariantDecl
+    | 'private'? 'type'               AnnotationTypeDecl     // [annotations]; chosen when the name starts with '@'
+    | 'private'? 'def'                AnnotationAlias        // [annotations]; 'private def' only for aliases
     | 'private'? 'enum'               EnumDecl
     | 'private'? 'packing'            PackingDecl
-    | 'private'? '@type'              AnnotationTypeDecl     // [annotations]
-    | 'private'? '@def'               AnnotationAlias        // [annotations]
     | 'import' string? 'component'    id Members             // members may carry import names
     | 'layout'                        LayoutDecl
-    | 'export'                        ExportDecl             // annotations are an error here
+    | 'export'                        ExportDecl             // Anns apply to every ExportDecl produced
     | 'var'                           FieldDecls             // members of the file's synthetic component
     | 'def'                           DefDecl )
 ```
@@ -91,10 +91,23 @@ DottedVarExpr ::= id TypeArgs? ('.' (id TypeArgs? | AnnotationName))*
 ### Annotation declarations `[annotations]`
 
 ```
-AnnotationTypeDecl ::= id ('[' AnnParam,* ']')? (';' | Members)    // only 'def' members allowed
-AnnotationAlias    ::= id '=' Annotation (',' Annotation)* ';'
+AnnotationTypeDecl ::= AnnotationName ('[' AnnParam,* ']')? (';' | Members)   // only 'def' members allowed
+AnnotationAlias    ::= AnnotationName '=' Annotation+ ';'                     // e.g. def @hot = @inline @cold;
 AnnParam           ::= Anns id ':' TypeRef ('=' Expr)?
 ```
+
+The name of an annotation type or alias is written with its `@` (e.g. `type @foo;`,
+`def @bar = @foo;`), using the same lexical rules as an annotation use: no space after `@`, and not
+a keyword. The `@` after `type` or `def` is what selects an annotation declaration. The `@` is part
+of the stored name, so `@foo` cannot collide with an ordinary identifier `foo` (aliases are members
+of the file's synthetic component, alongside top-level `def`s).
+
+- `def @name` is only allowed at top level; in a class, component, variant body, `export def`, or
+  local `def` statement it is an error.
+- An alias expansion is a run of annotations separated by whitespace, written as they would be in
+  front of a declaration. Commas are not allowed, since `def a = 1, b = 2;` uses them to separate
+  declarators.
+- `@file` is the only remaining `@`-keyword form.
 
 ### Variant constraints (checked by the parser or verifier)
 
