@@ -1,0 +1,151 @@
+// Copyright 2026 Virgil authors. All rights reserved.
+// See LICENSE for details of Apache 2.0 license.
+
+// Checks the output of {ShadowStackSpiller} by abstract interpretation of the machine code.
+// It relies on neither liveness, dominators, nor the order of instructions between blocks.
+// The abstract state is a set of facts, any of which may hold on some path:
+//   - STALE(v): the register of {v} was killed or never properly restored
+//   - UNSAVED(v): the save slot of {v} does not hold its current value
+//   - ACTIVE / INACTIVE: the shadow stack frame is allocated / not allocated
+class SpillVerifier(codegen: SsaMachGen, useShadowStack: bool) {
+	def numVars = codegen.vars.length;
+	def numBlocks = codegen.blocks.order.length;
+	def ACTIVE = numVars * 2;
+	def INACTIVE = ACTIVE + 1;
+	def matrix = BitMatrix.new(numBlocks + 2, numVars * 2 + 2);	// state at the end of each block
+	def cur = matrix.row(numBlocks);
+	def tmp = matrix.row(numBlocks + 1);
+	def slotVars = Vector<VReg>.new();
+	var block: SsaBlock;
+	var changed: bool;
+	var reporting: bool;
+	var errors = 0;
+
+	// Returns {true} if the code is correct; otherwise prints all errors found.
+	def verify() -> bool {
+		changed = true;
+		while (changed) {
+			changed = false;
+			visitAll();
+		}
+		reporting = true;
+		visitAll();
+		return errors == 0;
+	}
+	private def visitAll() {
+		cur.clear();
+		for (v < numVars) cur[numVars + v] = true;
+		cur[INACTIVE] = true;
+		codegen.iterateInstructionsForward(visit);
+		finishBlock();
+	}
+	private def visit(b: SsaBlock, i: ArchInstr) {
+		match (int.view(i.opcode())) {
+			ArchInstrs.ARCH_BLOCK => {
+				finishBlock();
+				return startBlock(b);
+			}
+			ArchInstrs.ARCH_GETSHADOWSTACKPTR => {
+				if (cur[ACTIVE]) error("frame allocated twice", null, i);
+				return;
+			}
+			ArchInstrs.ARCH_ALLOCSHADOWSTACK => return setActive(true);
+			ArchInstrs.ARCH_SETSHADOWSTACKPTR => {
+				checkActive(i);
+				return setActive(false);
+			}
+			ArchInstrs.ARCH_SAVE => {
+				var v = Operand.Use.!(i.operands[i.operands.length - 1]).vreg;
+				if (useShadowStack) checkSlot(i.operands[0], v, i);
+				if (cur[v.varNum]) error("save of stale", v, i);
+				cur[numVars + v.varNum] = false;
+				return;
+			}
+			ArchInstrs.ARCH_RESTORE => {
+				var v = Operand.Def.!(i.operands[0]).vreg;
+				if (useShadowStack) checkSlot(i.operands[1], v, i);
+				cur[v.varNum] = cur[numVars + v.varNum];
+				return;
+			}
+		}
+		for (o in i.operands) match (o) {
+			Use(v, constraint) => checkUse(v, i);
+			Overwrite(d, v, constraint) => checkUse(v, i);
+			_ => ;
+		}
+		for (o in i.operands) match (o) {
+			RefMap(livepoint, outgoing, regMap) => if (!regMap) killAll();
+			_ => ;
+		}
+		for (o in i.operands) match (o) {
+			Def(v, constraint) => define(v);
+			Overwrite(v, use, constraint) => define(v);
+			DefSlot(regClass, slot) => defineSlot(slot);
+			_ => ;
+		}
+	}
+	private def startBlock(b: SsaBlock) {
+		block = b;
+		if (b.info.srpo_num != 0) cur.clear(); // instructions may precede the first block
+		for (e in b.preds) cur.ori(e.src.block().info.srpo_num);
+	}
+	private def finishBlock() {
+		if (block == null) return;
+		var row = block.info.srpo_num;
+		if (reporting) {
+			if (cur[ACTIVE] && block.succs().length == 0) error("frame not freed", null, null);
+		} else {
+			tmp.copyi(row);
+			tmp.flip();
+			tmp.and(cur);
+			if (!tmp.isZero()) changed = true;
+			matrix.copy(row, cur.index);
+		}
+		block = null;
+	}
+	private def setActive(active: bool) {
+		cur[ACTIVE] = active;
+		cur[INACTIVE] = !active;
+	}
+	private def define(v: VReg) {
+		if (v == null) return;
+		cur[v.varNum] = false;
+		cur[numVars + v.varNum] = true;
+	}
+	// The caller wrote {slot}, so any variable assigned to it is already saved.
+	private def defineSlot(slot: int) {
+		for (i < numVars) {
+			var v = codegen.vars[i];
+			if (v != null && !v.isConst() && v.spill == slot) cur[numVars + i] = false;
+		}
+	}
+	private def killAll() {
+		for (i < numVars) {
+			var v = codegen.vars[i];
+			if (v != null && !v.isConst() && (!useShadowStack || codegen.isRef(v))) cur[i] = true;
+		}
+	}
+	private def checkUse(v: VReg, i: ArchInstr) {
+		if (v != null && cur[v.varNum]) error("use of stale", v, i);
+	}
+	private def checkActive(i: ArchInstr) {
+		if (cur[INACTIVE]) error("frame not allocated", null, i);
+	}
+	private def checkSlot(o: Operand, v: VReg, i: ArchInstr) {
+		checkActive(i);
+		var slot = codegen.toInt(o);
+		while (slotVars.length <= slot) slotVars.put(null);
+		if (slotVars[slot] == null) slotVars[slot] = v;
+		else if (slotVars[slot] != v) error("slot conflict", v, i);
+	}
+	private def error(msg: string, v: VReg, i: ArchInstr) {
+		if (!reporting) return;
+		errors++;
+		var buf = TerminalBuffer.new().put2("spill error in %q: %s", codegen.context.method.renderLong, msg);
+		if (v != null) buf.put1(" v%d", v.varNum);
+		if (v != null && v.ssa != null) buf.put1(" @%d", v.ssa.uid);
+		if (block != null) buf.put1(" in #%d", block.uid);
+		if (i != null) buf.put1(" at op %d", i.opcode());
+		buf.outln();
+	}
+}

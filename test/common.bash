@@ -489,7 +489,7 @@ function is_gc_target() {
 	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|riscv64-linux)
 	    return 0
 	    ;;
-	wasm)
+	wasm|wasm-wave|wasm-wasi1)
 	    [ "$TEST_GC_WASM" != 0 ] && return 0
 	    ;;
     esac
