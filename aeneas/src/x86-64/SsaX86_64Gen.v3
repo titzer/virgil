@@ -69,6 +69,8 @@ def I_SYSCALL		= 0x78;
 def I_RETTO		= 0x79;
 def I_SYSCALL_FLAGS	= 0x7A;
 def I_KILL_REGS		= 0x80;
+def I_ALLOC		= 0x81;
+def I_SAFEPOINT		= 0x82;
 
 def I_QD_DIFF = I_ADDQ - I_ADDD; // Used to compute 64-bit opcode from 32-bit opcode
 
@@ -114,335 +116,61 @@ class SsaX86_64Gen extends SsaMachGen {
 	def asm: X86_64MacroAssembler;
 	def m = SsaInstrMatcher.new();
 	def dwarf: Dwarf;
+	def deferredCalls = Vector<X86_64DeferredCall>.new();
 
-	new(context: SsaContext, mach: MachProgram, asm, w: MachDataWriter, dwarf) super(context, mach, Regs.SET, w) {
+	new(context: SsaContext, mach: MachProgram, regSet: MachRegSet, asm, w: MachDataWriter, dwarf) super(context, mach, regSet, w) {
 		if (dwarf != null) dwarf.context = context;
 	}
 
-	def visitApply(block: SsaBlock, i: SsaApplyOp) {
-		match (i.op.opcode) {
-			IntAdd => {
-				emitIntBinop(I_ADDD, i);
-			}
-			IntSub => {
-				var yval = m.intbinop(i);
-				if (MATCH_NEG && m.xconst &&
-						((m.inttype.width <= 32 && m.xint == 0) || (m.inttype.width > 32 && m.xlong == 0))) {
-					var op = if(m.inttype.width > 32, I_NEGQ, I_NEGD);
-					return emit1(op | (AM_OP << AM_SHIFT), ovwReg(i, m.y));
-				}
-				emitIntBinop(I_SUBD, i);
-			}
-			IntMul => {
-				// XXX: multiply by 1, 2, 3, 4, 5, 9, powers of 2
-				var t = selectWidth(i, I_MULD), opcode = t.0, wide = t.1;
-				m.intbinop(i);
-				ovwReg(i, m.x);
-				if (tryUseImm32(m.y)) return emitN(opcode | (AM_OP_IMM << AM_SHIFT));
-				useAtWidth(wide, m.y);
-				return emitN(opcode | (AM_REG_OP << AM_SHIFT));
-			}
-			IntDiv => emitIntDivMod(i, false);
-			IntMod => emitIntDivMod(i, true);
-			BoolAnd => emitSimpleBinop(I_ANDD, false, i, m.boolbinop(i));
-			BoolOr => emitSimpleBinop(I_ORD, false, i, m.boolbinop(i));
-			IntAnd => emitIntBinop(I_ANDD, i);
-			IntOr => emitIntBinop(I_ORD, i);
-			IntXor => emitIntBinop(I_XORD, i);
-			IntShl => emitShift(i, selectWidth(i, I_SHLD).0);
-			IntSar => emitShift(i, selectWidth(i, I_SARD).0);
-			IntShr => emitShift(i, selectWidth(i, I_SHRD).0);
-			IntViewI => emitIntViewI(i);
-			IntViewB => emitIntViewB(i);
-			IntViewP => return emitMovq(i);
-			FloatViewI(is64) => {
-				emit2(if(is64, I_MOVSD, I_MOVSS) | (AM_XMM_REG << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			IntCastF(is64) => emitIntConvertF(i, is64);
-			FloatPromoteI(is64) => emitFloatRoundI(i, is64);
-			FloatRoundI(is64) => emitFloatRoundI(i, is64);
-			FloatRound(is64) => {
-				var round = int.view(X86_64Rounding.TO_NEAREST.tag) << ROUNDING_SHIFT;
-				emit2(round | if(is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			FloatAbs(is64) => {
-				var t = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32));
-				emit2(if(is64, I_PSLLQ, I_PSLLD) | (AM_XMM_IMM << AM_SHIFT), ovwv(t, getVReg(i.input0()), Regs.XMM_CLASS), useInt(1));
-				emit2(if(is64, I_PSRLQ, I_PSRLD) | (AM_XMM_IMM << AM_SHIFT), ovwv(getVReg(i), t, Regs.XMM_CLASS), useInt(1));
-			}
-			FloatCeil(is64) => {
-				var round = int.view(X86_64Rounding.TO_POS_INF.tag) << ROUNDING_SHIFT;
-				emit2(round | if(is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			FloatFloor(is64) => {
-				var round = int.view(X86_64Rounding.TO_NEG_INF.tag) << ROUNDING_SHIFT;
-				emit2(round | if(is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			FloatRoundD => {
-				emit2(I_CVTSD2SS | (AM_XMM_OP << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			IntViewF(is64) => {
-				emit2(if(is64, I_MOVSD, I_MOVSS) | (AM_REG_XOP << AM_SHIFT), dfnReg(i), use(i.input0()));
-			}
-			IntTruncF(is64) => emitIntConvertF(i, is64);
-			FloatPromoteF => {
-				emit2(I_CVTSS2SD | (AM_XMM_OP << AM_SHIFT), dfnReg(i), use(i.input0()));
-			}
-			BoolEq,
-			BoolNot,
-			RefEq,
-			IntEq,
-			IntLt,
-			IntLteq,
-			FloatEq,
-			FloatNe,
-			FloatLt,
-			FloatLteq,
-			PtrLt,
-			PtrLteq => {
-				var conds = emitCmp(i, false);
-				emitSetC(getVReg(i), conds);
-			}
-			FloatAdd(is64) => emitFloatBinop(i, if(is64, I_ADDSD, I_ADDSS));
-			FloatSub(is64) => emitFloatBinop(i, if(is64, I_SUBSD, I_SUBSS));
-			FloatMul(is64) => emitFloatBinop(i, if(is64, I_MULSD, I_MULSS));
-			FloatDiv(is64) => emitFloatBinop(i, if(is64, I_DIVSD, I_DIVSS));
-			FloatBitEq(is64) => {
-				var t1 = newTmp(i.op.typeArgs[0]), t2 = newTmp(Int.TYPE);
-				emit2(if(is64, I_PCMPEQQ, I_PCMPEQD) | (AM_XMM_XMM << AM_SHIFT),
-					ovwv(t1, getVReg(i.input0()), Regs.XMM_CLASS),
-					useReg(i.input1()));
-				emit2(I_MOVSD | (AM_REG_XOP << AM_SHIFT), dfnv(t2, Regs.GPR_CLASS), usev(t1, 0));
-				emit2(I_ANDD | (AM_OP_IMM << AM_SHIFT), ovwv(getVReg(i), t2, Regs.GPR_CLASS), useInt(1));
-			}
-			FloatSqrt(is64) => {
-				emit2(if(is64, I_SQRTSD, I_SQRTSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(i), use(i.input0()));
-			}
-			ConditionalThrow(exception) => {
-				var conds = emitCmp(i.input0(), true);
-				// TODO: handle multiple conditions for conditional throw
-				emit1(ArchInstrs.FLAG_NO_GAP | I_THROWC | encodeCond(conds.cond1), useExSource(exception, i.source));
-			}
-			NullCheck => {
-				if (!V3Op.needsNullCheck(i, i.input0())) return;
-				useMrrsd(i.input0(), null, 1, null);
-				useInt(0);
-				useExSource(V3Exception.NullCheck, i.source);
-				return emitN(I_TESTQ | (AM_MRRSD_IMM << AM_SHIFT));
-			}
-			PtrLoad => {
-				var lt = i.op.typeArgs[1], size = mach.sizeOf(lt);
-				var t = matchMrrsd(i.input0());
-				var opcode: int;
-				match (size) {
-					1 => opcode = if(V3.isSigned(lt), I_MOVBSX, I_MOVBZX) | (AM_REG_MRRSD << AM_SHIFT);
-					2 => opcode = if(V3.isSigned(lt), I_MOVWSX, I_MOVWZX) | (AM_REG_MRRSD << AM_SHIFT);
-					4 => opcode = if(FloatType.?(lt),
-						I_MOVSS | (AM_XMM_MRRSD << AM_SHIFT),
-						I_MOVD | (AM_REG_MRRSD << AM_SHIFT));
-					8 => opcode = if(FloatType.?(lt),
-						I_MOVSD | (AM_XMM_MRRSD << AM_SHIFT),
-						I_MOVQ | (AM_REG_MRRSD << AM_SHIFT));
-					_ => context.fail("invalid size for load");
-				}
-				dfnReg(i);
-				useMrrsd(t);
-				if (!i.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, i.source);
-				return emitN(opcode);
-			}
-			PtrStore => {
-				var lt = i.op.typeArgs[1], size = mach.sizeOf(lt);
-				var t = matchMrrsd(i.input0());
-				useMrrsd(t);
-				var y = i.input1();
-				var opcode: int;
-				if (tryUseImm32(y)) {
-					// store of constant to memory; ignore floating point if imm32
-					match (size) {
-						1 => opcode = I_MOVB;
-						2 => opcode = I_MOVW;
-						4 => opcode = I_MOVD;
-						8 => opcode = I_MOVQ;
-						_ => context.fail("invalid size for store");
-					}
-					opcode |= (AM_MRRSD_IMM << AM_SHIFT);
-				} else {
-					match (size) {
-						1 => opcode = I_MOVB | (AM_MRRSD_REG << AM_SHIFT);
-						2 => opcode = I_MOVW | (AM_MRRSD_REG << AM_SHIFT);
-						4 => opcode = if(FloatType.?(lt),
-							I_MOVSS | (AM_MRRSD_XMM << AM_SHIFT),
-							I_MOVD | (AM_MRRSD_REG << AM_SHIFT));
-						8 => opcode = if(FloatType.?(lt),
-							I_MOVSD | (AM_MRRSD_XMM << AM_SHIFT),
-							I_MOVQ | (AM_MRRSD_REG << AM_SHIFT));
-						_ => context.fail("invalid size for store");
-					}
-					useReg(y);
-				}
-				if (!i.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, i.source);
-				emitN(opcode);
-			}
-			PtrCmpSwp => {
-				var t = matchMrrsd(i.input0());
-				useMrrsdConstrained(t, Regs.NOT_RAX);
-				var vi = i.inputs[2].dest;
-				useFixed(vi, Regs.NOT_RAX);
-				var expect = useFixed(i.input1(), Regs.RAX); // expect in RAX as extra operand
-				var size = mach.sizeOf(i.op.typeArgs[1]);
-				var opcode: int;
-				match (size) {
-					1 => opcode = I_CMPXCHG8;
-					2 => opcode = I_CMPXCHG16;
-					4 => opcode = I_CMPXCHG32;
-					8 => opcode = I_CMPXCHG64;
-					_ => context.fail("invalid size for cmpswp");
-				}
-				if (!i.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, i.source);
-				emitN(opcode | (AM_MRRSD_REG << AM_SHIFT));
-				emit1(ArchInstrs.FLAG_NO_GAP | I_SETC | encodeCond(X86_64Conds.Z), dfnReg(i));
-			}
-			PtrAdd => emitSimpleBinop(I_ADDQ, true, i, (0, m.binop(i)).0);
-			PtrSub => emitSimpleBinop(I_SUBQ, true, i, (0, m.binop(i)).0);
-			Alloc => {
-				if (mach.allocStub != null) {
-					// generate a call to the allocation stub
-					dfnFixed(i, Regs.RAX); // TODO: manual calling convention
-					kill(Regs.ALL);
-					refmap(null);
-					useImm(mach.allocStub);
-					useFixed(i.input0(), Regs.RSI); // TODO: manual calling convention
-					useExSource(null, i.source);
-					emitN(I_CALL);
-				} else {
-					// no allocation stub; emit test allocation
-					emit1(I_TEST_ALLOC | (AM_OP << AM_SHIFT), ovwReg(i, i.input0()));
-				}
-			}
-			CallAddress(funcRep) => emitCall(i, funcRep);
-			CallerIp => {
-				emit1(I_CALLER_IP, dfnReg(i));
-			}
-			CallerSp => {
-				emit1(I_CALLER_SP, dfnReg(i));
-			}
-			KillRegisters => {
-				kill(Regs.ALL);
-				refmap(null); // TODO: refmap should not be necessary for kill
-				emitN(I_KILL_REGS);
-			}
-			ForceGc => {
-				if (mach.gcStub == null) return; // no runtime GC; nop
-				// generate a call to the forced-GC stub
-				kill(Regs.ALL);
-				refmap(null);
-				useImm(mach.gcStub);
-				useExSource(null, i.source);
-				emitN(I_CALL);
-			}
-			CallKernel(kernel) => emitCallKernel(i, kernel);
-			ReturnTo => emitReturnTo(i);
-			TupleGetElem => ; // do nothing; calls will define their projections
-			_ => return context.fail1("unexpected opcode %s", i.op.opcode.name);
+	def isWide(t: Type) -> bool {
+		return PrimType.!(t).width > 32;
+	}
+	def selectWidth(t: Type, op: int) -> (int, bool) {
+		var w = isWide(t);
+		return (if(w, op + I_QD_DIFF, op), w);
+	}
+	def emitIntBinop(opcode: int, i: SsaApplyOp, it: IntType) {
+		var t = selectWidth(it, opcode);
+		emitSimpleBinop(t.0, t.1, i, m.intbinop(i));
+	}
+	def emitSimpleBinop(opcode: int, is64: bool, i: SsaApplyOp, unused: int) {
+		// XXX: select better left operand using liveness
+		ovwReg(i, m.x);
+		if (tryUseImm32(m.y)) {
+			opcode |= (AM_OP_IMM << AM_SHIFT);
+		} else { // XXX: cover loads with mrrsd operand
+			opcode |= (AM_REG_OP << AM_SHIFT);
+			useAtWidth(is64, m.y);
 		}
+		emitN(opcode);
 	}
-	def emitIntConvertF(i: SsaApplyOp, is64: bool) {
-		var it = IntType.!(i.op.typeArgs[1]);
-		var t1 = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32));
-		var round = int.view(RoundingMode.TO_ZERO.tag) << ROUNDING_SHIFT;
-		emit2(round | if(is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnv(t1, Regs.XMM_CLASS), use(i.input0()));
-		match (it.rank) {
-			SUBU32, SUBI32, I32 => {
-				emit2(if(is64, I_CVTSD2SID, I_CVTSS2SID) | (AM_REG_XOP << AM_SHIFT), dfnReg(i), usev(t1, 0));
-			}
-			U32, SUBI64, SUBU64, I64 => {
-				emit2(if(is64, I_CVTSD2SIQ, I_CVTSS2SIQ) | (AM_REG_XOP << AM_SHIFT), dfnReg(i), usev(t1, 0));
-			}
-			U64 => {
-				var t2 = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32)); // because TRUNCD macro overwrites XMM input
-				emit2(if(is64, I_TRUNCD_U64, I_TRUNCS_U64), dfnReg(i), ovwv(t2, t1, Regs.XMM_CLASS));
-			}
+	def visitIntAdd(opcode: Opcode.IntAdd)	{ emitIntBinop(I_ADDD, app, opcode.t); }
+	def visitIntSub(opcode: Opcode.IntSub) {
+		var yval = m.intbinop(app);
+		if (MATCH_NEG && m.xconst &&
+				((m.inttype.width <= 32 && m.xint == 0) || (m.inttype.width > 32 && m.xlong == 0))) {
+			var op = if(m.inttype.width > 32, I_NEGQ, I_NEGD);
+			return emit1(op | (AM_OP << AM_SHIFT), ovwReg(app, m.y));
 		}
+		emitIntBinop(I_SUBD, app, opcode.t);
 	}
-	def emitFloatRoundI(i: SsaApplyOp, is64: bool) {
-		var it = IntType.!(i.op.typeArgs[0]);
-		match (it.rank) {
-			SUBI32, SUBU32, I32 => {
-				var opcode = if(is64, I_CVTSI2SDD, I_CVTSI2SSD);
-				emit2(opcode | (AM_XMM_REG << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-			U32, SUBI64, SUBU64, I64, U64 => {
-				var opcode = if(is64, I_CVTSI2SDQ, I_CVTSI2SSQ);
-				emit2(opcode | (AM_XMM_REG << AM_SHIFT), dfnReg(i), useReg(i.input0()));
-			}
-		}
+	def visitIntMul(x: Opcode.IntMul) {
+		// XXX: multiply by 1, 2, 3, 4, 5, 9, powers of 2
+		var t = selectWidth(x.t, I_MULD), opcode = t.0, wide = t.1;
+		m.intbinop(app);
+		ovwReg(app, m.x);
+		if (tryUseImm32(m.y)) return emitN(opcode | (AM_OP_IMM << AM_SHIFT));
+		useAtWidth(wide, m.y);
+		return emitN(opcode | (AM_REG_OP << AM_SHIFT));
 	}
-	def emitIntViewI(i: SsaApplyOp) {
-		var ft = IntType.!(i.op.typeArgs[0]);
-		var tt = IntType.!(i.op.typeArgs[1]);
-		var y = i.input0();
-		match (tt.rank) {
-			U32,
-			I32 => return emitMovd(i); // nop
-			SUBU32 => return emit2(I_ANDD | (AM_OP_IMM << AM_SHIFT), ovwReg(i, y), useImm(tt.max));
-			SUBI32 => return emitShiftShift(i, I_SHLD, I_SARD, tt.ishift);
-			_ => ;
-		}
-		match (ft.rank) {
-			SUBI32, I32 => match (tt.rank) {
-				U64,
-				I64,
-				SUBI64 => emitShiftShift(i, I_SHLQ, I_SARQ, ft.lshift);
-				SUBU64 => {
-					var t1 = newTmp(tt), t2 = newTmp(tt), t3 = newTmp(tt), reg = Regs.GPR_CLASS;
-					var am = (AM_OP_IMM << AM_SHIFT);
-					emit2(I_SHLQ | am, ovwv(t1, getVReg(i.input0()), reg), useInt(32));
-					emit2(I_SARQ | am, ovwv(t2, t1, reg), useInt(32));
-					emit2(I_SHLQ | am, ovwv(t3, t2, reg), useInt(tt.lshift));
-					emit2(I_SHRQ | am, ovwv(getVReg(i), t3, reg), useInt(tt.lshift));
-				}
-				_ => ; // handled above
-			}
-			SUBU32, U32 => {
-				emitMovd(i);
-			}
-			SUBI64, I64 => match (tt.rank) {
-				U64,
-				I64 => emitMovq(i);
-				SUBU64 => emitShiftShift(i, I_SHLQ, I_SHRQ, tt.lshift);
-				SUBI64 => emitShiftShift(i, I_SHLQ, I_SARQ, tt.lshift);
-				_ => ; // handled above
-			}
-			SUBU64, U64 => match (tt.rank) {
-				U64,
-				I64 => emitMovq(i);
-				SUBU64  => emitShiftShift(i, I_SHLQ, I_SHRQ, tt.lshift);
-				SUBI64  => emitShiftShift(i, I_SHLQ, I_SARQ, tt.lshift);
-				_ => ; // handled above
-			}
-		}
-	}
-	def emitIntViewB(i: SsaApplyOp) {
-		def tt = IntType.!(i.op.typeArgs[1]);
-		if (tt.width > 32) {
-			emitShiftShift(i, I_SHLQ, I_SHRQ, 63);
-		} else {
-			emitShiftShift(i, I_SHLD, I_SHRD, 31);
-		}
-	}
-	def emitShiftShift(i: SsaApplyOp, op1: int, op2: int, width: int) {
-		var t = newTmp(i.op.typeArgs[1]), reg = anyReg(t);
-		emit2(op1 | (AM_OP_IMM << AM_SHIFT), ovwv(t, getVReg(i.input0()), reg), useInt(width));
-		emit2(op2 | (AM_OP_IMM << AM_SHIFT), ovwv(getVReg(i), t, reg), useInt(width));
-	}
-	def emitMovd(i: SsaApplyOp) {
-		emit2(I_MOVD | (AM_REG_OP << AM_SHIFT), dfnReg(i), use(i.input0()));
-	}
-	def emitMovq(i: SsaApplyOp) {
-		emit2(I_MOVQ | (AM_REG_OP << AM_SHIFT), dfnReg(i), useAtWidth(true, i.input0()));
-	}
-	def emitIntDivMod(i: SsaApplyOp, isMod: bool) {
-		var it = IntType.!(i.op.typeArgs[0]);
+	def visitBoolAnd(opcode: Opcode.BoolAnd)	{ emitSimpleBinop(I_ANDD, false, app, m.boolbinop(app)); }
+	def visitBoolOr(opcode: Opcode.BoolOr)		{ emitSimpleBinop(I_ORD, false, app, m.boolbinop(app)); }
+	def visitIntAnd(opcode: Opcode.IntAnd)		{ emitIntBinop(I_ANDD, app, opcode.t); }
+	def visitIntOr(opcode: Opcode.IntOr)		{ emitIntBinop(I_ORD, app, opcode.t); }
+	def visitIntXor(opcode: Opcode.IntXor)		{ emitIntBinop(I_XORD, app, opcode.t); }
+	def visitPtrAdd(opcode: Opcode.PtrAdd)		{ emitSimpleBinop(I_ADDQ, true, app, (0, m.binop(app)).0); }
+	def visitPtrSub(opcode: Opcode.PtrSub)		{ emitSimpleBinop(I_SUBQ, true, app, (0, m.binop(app)).0); }
+	def emitIntDivMod(i: SsaApplyOp, it: IntType, isMod: bool) {
 		var x = i.input0();
 		var upper: VReg;
 		if (it.signed) {
@@ -464,7 +192,150 @@ class SsaX86_64Gen extends SsaMachGen {
 		usev(upper, Regs.RDX);
 		useFixed(i.input1(), Regs.NOT_RAX_RDX);
 		if (!i.facts.O_NO_ZERO_CHECK) useExSource(V3Exception.DivideByZero, i.source);
-		return emitN(selectWidth(i, if(it.signed, I_IDIVD, I_DIVD)).0);
+		return emitN(selectWidth(it, if(it.signed, I_IDIVD, I_DIVD)).0);
+	}
+	def visitIntDiv(opcode: Opcode.IntDiv)	{ emitIntDivMod(app, opcode.t, false); }
+	def visitIntMod(opcode: Opcode.IntMod)	{ emitIntDivMod(app, opcode.t, true); }
+	def emitShift(i: SsaApplyOp, opcode: int) {
+		// XXX: match x << (y & mask)
+		var yval = m.intbinop(i);
+		if (MATCH_OP_I && m.yconst) {
+			var shiftor = if(m.wide, u6.view(m.ylong), u5.view(m.yint));
+			return emit2(opcode | (AM_OP_IMM << AM_SHIFT), ovwReg(i, m.x), useInt(shiftor));
+		}
+		return emit2(opcode | (AM_OP << AM_SHIFT), ovwRegFixed(i, m.x, Regs.NOT_RCX), useFixed(m.y, Regs.RCX));
+	}
+	def visitIntShl(opcode: Opcode.IntShl)	{ emitShift(app, selectWidth(opcode.t, I_SHLD).0); }
+	def visitIntSar(opcode: Opcode.IntSar)	{ emitShift(app, selectWidth(opcode.t, I_SARD).0); }
+	def visitIntShr(opcode: Opcode.IntShr)	{ emitShift(app, selectWidth(opcode.t, I_SHRD).0); }
+	def emitShiftShift(i: SsaApplyOp, to: IntType, op1: int, op2: int, width: int) {
+		var t = newTmp(to), reg = anyReg(t);
+		emit2(op1 | (AM_OP_IMM << AM_SHIFT), ovwv(t, getVReg(i.input0()), reg), useInt(width));
+		emit2(op2 | (AM_OP_IMM << AM_SHIFT), ovwv(getVReg(i), t, reg), useInt(width));
+	}
+	def emitMovd(i: SsaApplyOp) {
+		emit2(I_MOVD | (AM_REG_OP << AM_SHIFT), dfnReg(i), use(i.input0()));
+	}
+	def emitMovq(i: SsaApplyOp) {
+		emit2(I_MOVQ | (AM_REG_OP << AM_SHIFT), dfnReg(i), useAtWidth(true, i.input0()));
+	}
+	def visitIntViewI(opcode: Opcode.IntViewI) {
+		var tt = opcode.to;
+		var y = app.input0();
+		match (tt.rank) {
+			U32,
+			I32 => return emitMovd(app); // nop
+			SUBU32 => return emit2(I_ANDD | (AM_OP_IMM << AM_SHIFT), ovwReg(app, y), useImm(tt.max));
+			SUBI32 => return emitShiftShift(app, tt, I_SHLD, I_SARD, tt.ishift);
+			_ => ;
+		}
+		match (opcode.from.rank) {
+			SUBI32, I32 => match (tt.rank) {
+				U64,
+				I64,
+				SUBI64 => emitShiftShift(app, tt, I_SHLQ, I_SARQ, opcode.from.lshift);
+				SUBU64 => {
+					var t1 = newTmp(tt), t2 = newTmp(tt), t3 = newTmp(tt), reg = Regs.GPR_CLASS;
+					var am = (AM_OP_IMM << AM_SHIFT);
+					emit2(I_SHLQ | am, ovwv(t1, getVReg(app.input0()), reg), useInt(32));
+					emit2(I_SARQ | am, ovwv(t2, t1, reg), useInt(32));
+					emit2(I_SHLQ | am, ovwv(t3, t2, reg), useInt(tt.lshift));
+					emit2(I_SHRQ | am, ovwv(getVReg(app), t3, reg), useInt(tt.lshift));
+				}
+				_ => ; // handled above
+			}
+			SUBU32, U32 => {
+				emitMovd(app);
+			}
+			SUBI64, I64 => match (tt.rank) {
+				U64,
+				I64 => emitMovq(app);
+				SUBU64 => emitShiftShift(app, tt, I_SHLQ, I_SHRQ, tt.lshift);
+				SUBI64 => emitShiftShift(app, tt, I_SHLQ, I_SARQ, tt.lshift);
+				_ => ; // handled above
+			}
+			SUBU64, U64 => match (tt.rank) {
+				U64,
+				I64 => emitMovq(app);
+				SUBU64  => emitShiftShift(app, tt, I_SHLQ, I_SHRQ, tt.lshift);
+				SUBI64  => emitShiftShift(app, tt, I_SHLQ, I_SARQ, tt.lshift);
+				_ => ; // handled above
+			}
+		}
+	}
+	def visitIntViewB(opcode: Opcode.IntViewB) {
+		var tt = opcode.to;
+		if (tt.width > 32) {
+			emitShiftShift(app, tt, I_SHLQ, I_SHRQ, 63);
+		} else {
+			emitShiftShift(app, tt, I_SHLD, I_SHRD, 31);
+		}
+	}
+	def visitIntViewP(opcode: Opcode.IntViewP) {
+		emitMovq(app); // XXX: convert to nop instead of move
+	}
+	def visitFloatViewI(opcode: Opcode.FloatViewI) {
+		emit2(if(opcode.to.is64, I_MOVSD, I_MOVSS) | (AM_XMM_REG << AM_SHIFT), dfnReg(app), useReg(app.input0()));
+	}
+	def visitIntViewF(opcode: Opcode.IntViewF) {
+		emit2(if(opcode.from.is64, I_MOVSD, I_MOVSS) | (AM_REG_XOP << AM_SHIFT), dfnReg(app), use(app.input0()));
+	}
+	def emitIntConvertF(i: SsaApplyOp, it: IntType, is64: bool) {
+		var t1 = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32));
+		var round = int.view(RoundingMode.TO_ZERO.tag) << ROUNDING_SHIFT;
+		emit2(round | if(is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnv(t1, Regs.XMM_CLASS), use(i.input0()));
+		match (it.rank) {
+			SUBU32, SUBI32, I32 => {
+				emit2(if(is64, I_CVTSD2SID, I_CVTSS2SID) | (AM_REG_XOP << AM_SHIFT), dfnReg(i), usev(t1, 0));
+			}
+			U32, SUBI64, SUBU64, I64 => {
+				emit2(if(is64, I_CVTSD2SIQ, I_CVTSS2SIQ) | (AM_REG_XOP << AM_SHIFT), dfnReg(i), usev(t1, 0));
+			}
+			U64 => {
+				var t2 = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32)); // because TRUNCD macro overwrites XMM input
+				emit2(if(is64, I_TRUNCD_U64, I_TRUNCS_U64), dfnReg(i), ovwv(t2, t1, Regs.XMM_CLASS));
+			}
+		}
+	}
+	def visitIntCastF(opcode: Opcode.IntCastF)		{ emitIntConvertF(app, opcode.to, opcode.from.is64); }
+	def visitIntTruncF(opcode: Opcode.IntTruncF)	{ emitIntConvertF(app, opcode.to, opcode.from.is64); }
+	def emitFloatRoundI(i: SsaApplyOp, it: IntType, is64: bool) {
+		match (it.rank) {
+			SUBI32, SUBU32, I32 => {
+				var opcode = if(is64, I_CVTSI2SDD, I_CVTSI2SSD);
+				emit2(opcode | (AM_XMM_REG << AM_SHIFT), dfnReg(i), useReg(i.input0()));
+			}
+			U32, SUBI64, SUBU64, I64, U64 => {
+				var opcode = if(is64, I_CVTSI2SDQ, I_CVTSI2SSQ);
+				emit2(opcode | (AM_XMM_REG << AM_SHIFT), dfnReg(i), useReg(i.input0()));
+			}
+		}
+	}
+	def visitFloatPromoteI(opcode: Opcode.FloatPromoteI)	{ emitFloatRoundI(app, opcode.from, opcode.to.is64); }
+	def visitFloatRoundI(opcode: Opcode.FloatRoundI)	{ emitFloatRoundI(app, IntType.!(opcode.from), opcode.to.is64); }
+	def visitFloatRound(opcode: Opcode.FloatRound) {
+		var round = int.view(X86_64Rounding.TO_NEAREST.tag) << ROUNDING_SHIFT;
+		emit2(round | if(opcode.t.is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(app), useReg(app.input0()));
+	}
+	def visitFloatAbs(opcode: Opcode.FloatAbs) {
+		var is64 = opcode.t.is64;
+		var t = newTmp(if(is64, Float.FLOAT64, Float.FLOAT32));
+		emit2(if(is64, I_PSLLQ, I_PSLLD) | (AM_XMM_IMM << AM_SHIFT), ovwv(t, getVReg(app.input0()), Regs.XMM_CLASS), useInt(1));
+		emit2(if(is64, I_PSRLQ, I_PSRLD) | (AM_XMM_IMM << AM_SHIFT), ovwv(getVReg(app), t, Regs.XMM_CLASS), useInt(1));
+	}
+	def visitFloatCeil(opcode: Opcode.FloatCeil) {
+		var round = int.view(X86_64Rounding.TO_POS_INF.tag) << ROUNDING_SHIFT;
+		emit2(round | if(opcode.t.is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(app), useReg(app.input0()));
+	}
+	def visitFloatFloor(opcode: Opcode.FloatFloor) {
+		var round = int.view(X86_64Rounding.TO_NEG_INF.tag) << ROUNDING_SHIFT;
+		emit2(round | if(opcode.t.is64, I_ROUNDSD, I_ROUNDSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(app), useReg(app.input0()));
+	}
+	def visitFloatRoundD(opcode: Opcode.FloatRoundD) {
+		emit2(I_CVTSD2SS | (AM_XMM_OP << AM_SHIFT), dfnReg(app), useReg(app.input0()));
+	}
+	def visitFloatPromoteF(opcode: Opcode.FloatPromoteF) {
+		emit2(I_CVTSS2SD | (AM_XMM_OP << AM_SHIFT), dfnReg(app), use(app.input0()));
 	}
 	def emitCmp(i: SsaInstr, inblock: bool) -> X86_64CondPair {
 		if ((inblock && !inSameBlock(i)) || !SsaApplyOp.?(i)) return emitDefaultCmp(i);
@@ -475,34 +346,32 @@ class SsaX86_64Gen extends SsaMachGen {
 				var is64 = mach.refSize > 4;
 				return emitCmpBinop(if(is64, I_CMPQ, I_CMPD), is64, apply, Conds.Z);
 			}
-			IntEq => {
-				var t = intCmpOpcode(apply);
+			IntEq(it) => {
+				var t = intCmpOpcode(it);
 				return emitCmpBinop(t.0, t.1, apply, Conds.Z);
 			}
-			IntLt => {
-				var t = intCmpOpcode(apply);
-				return emitCmpBinop(t.0, t.1, apply, if(V3.isSigned(apply.op.typeArgs[0]), Conds.L, Conds.C));
+			IntLt(it) => {
+				var t = intCmpOpcode(it);
+				return emitCmpBinop(t.0, t.1, apply, if(V3.isSigned(it), Conds.L, Conds.C));
 			}
-			IntLteq => {
-				var t = intCmpOpcode(apply);
-				return emitCmpBinop(t.0, t.1, apply, if(V3.isSigned(apply.op.typeArgs[0]), Conds.LE, Conds.NA));
+			IntLteq(it) => {
+				var t = intCmpOpcode(it);
+				return emitCmpBinop(t.0, t.1, apply, if(V3.isSigned(it), Conds.LE, Conds.NA));
 			}
 			PtrLt =>	return emitCmpBinop(I_CMPQ, true, apply, Conds.C);
 			PtrLteq =>	return emitCmpBinop(I_CMPQ, true, apply, Conds.NA);
 			BoolNot =>	return emitCmp(i.input0(), inblock).negate();
-			FloatEq(is64) =>	return emitFloatCmp(is64, apply, Conds.Z, Conds.NP);
-			FloatNe(is64) =>	return emitFloatCmp(is64, apply, Conds.Z, Conds.NP).negate();
-			FloatLt(is64) =>	return emitFloatCmp(is64, apply, Conds.C, null);
-			FloatLteq(is64) =>	return emitFloatCmp(is64, apply, Conds.NA, null);
+			FloatEq(t) =>	return emitFloatCmp(t.is64, apply, Conds.Z, Conds.NP);
+			FloatNe(t) =>	return emitFloatCmp(t.is64, apply, Conds.Z, Conds.NP).negate();
+			FloatLt(t) =>	return emitFloatCmp(t.is64, apply, Conds.C, null);
+			FloatLteq(t) =>	return emitFloatCmp(t.is64, apply, Conds.NA, null);
 			// XXX: emitCmp of PtrCmpSwp
 			_ => ;
 		}
 		return emitDefaultCmp(i);
 	}
 	def emitDefaultCmp(i: SsaInstr) -> X86_64CondPair {
-		use(i);
-		useInt(0);
-		emitN(I_CMPB | (AM_OP_IMM << AM_SHIFT));
+		emit2(I_CMPB | (AM_OP_IMM << AM_SHIFT), use(i), useInt(0));
 		return X86_64CondPair.new(Conds.NZ, false, null);
 	}
 	def emitFloatCmp(is64: bool, i: SsaApplyOp, cond: X86_64Cond, reflex: X86_64Cond) -> X86_64CondPair {
@@ -521,32 +390,175 @@ class SsaX86_64Gen extends SsaMachGen {
 		}
 		if (tryUseImm32(y)) {
 			var yop = popLastOperand();
-			emit2(opcode | (AM_OP_IMM << AM_SHIFT), useAtWidth(is64, x), op(yop));
+			emit2(opcode | (AM_OP_IMM << AM_SHIFT), useAtWidth(is64, x), putOperand(yop));
 		} else {
-			useReg(x);
-			useAtWidth(is64, y);
-			emitN(opcode | (AM_REG_OP << AM_SHIFT));
+			emit2(opcode | (AM_REG_OP << AM_SHIFT), useReg(x), useAtWidth(is64, y));
 		}
 		return X86_64CondPair.new(cond, false, null);
 	}
-	// Returns {true} if {i} operates on 64-bit values.
-	def isWide(i: SsaApplyOp) -> bool {
-		return PrimType.!(i.op.typeArgs[0]).width > 32;
+	def intCmpOpcode(t: Type) -> (int, bool) {
+		if (isWide(t)) return (I_CMPQ, true);
+		return (if(PrimType.!(t).width <= 8, I_CMPB, I_CMPD), false);
 	}
-	def selectWidth(i: SsaApplyOp, op: int) -> (int, bool) {
-		var w = isWide(i);
-		return (if(w, op + I_QD_DIFF, op), w);
+	def emitSetC(dreg: VReg, conds: X86_64CondPair) {
+		var opcode = ArchInstrs.FLAG_NO_GAP | I_SETC, gloc = Regs.GPR_CLASS;
+		if (conds.cond2 == null) return emit1(opcode | encodeCond(conds.cond1), dfnv(dreg, gloc));
+		// emit multiple conditions, and/or them together
+		var t1 = newTmp(Bool.TYPE), t2 = newTmp(Bool.TYPE);
+		emit1(opcode | encodeCond(conds.cond1), dfnv(t1, gloc));
+		emit1(opcode | encodeCond(conds.cond2), dfnv(t2, gloc));
+		emit2(if(conds.and, I_ANDD, I_ORD) | (AM_REG_OP << AM_SHIFT), ovwv(dreg, t1, gloc), usev(t2, 0));
 	}
-	def intCmpOpcode(i: SsaApplyOp) -> (int, bool) {
-		if (isWide(i)) return (I_CMPQ, true);
-		return (if(PrimType.!(i.op.typeArgs[0]).width <= 8, I_CMPB, I_CMPD), false);
+	def emitCmpSetC(i: SsaApplyOp) {
+		var conds = emitCmp(i, false);
+		emitSetC(getVReg(i), conds);
 	}
-	def emitCall(call: SsaApplyOp, funcRep: Mach_FuncRep) {
-		var func = call.input0(), mi: MachInstr;
-		var conv = frame.allocCallerSpace(X86_64CallConv.getForV3Func(mach, funcRep));
+	def visitBoolEq(opcode: Opcode.BoolEq)		{ emitCmpSetC(app); }
+	def visitBoolNot(opcode: Opcode.BoolNot)	{ emitCmpSetC(app); }
+	def visitRefEq(opcode: Opcode.RefEq)		{ emitCmpSetC(app); }
+	def visitIntEq(opcode: Opcode.IntEq)		{ emitCmpSetC(app); }
+	def visitIntLt(opcode: Opcode.IntLt)		{ emitCmpSetC(app); }
+	def visitIntLteq(opcode: Opcode.IntLteq)	{ emitCmpSetC(app); }
+	def visitFloatEq(opcode: Opcode.FloatEq)	{ emitCmpSetC(app); }
+	def visitFloatNe(opcode: Opcode.FloatNe)	{ emitCmpSetC(app); }
+	def visitFloatLt(opcode: Opcode.FloatLt)	{ emitCmpSetC(app); }
+	def visitFloatLteq(opcode: Opcode.FloatLteq)	{ emitCmpSetC(app); }
+	def visitPtrLt(opcode: Opcode.PtrLt)		{ emitCmpSetC(app); }
+	def visitPtrLteq(opcode: Opcode.PtrLteq)	{ emitCmpSetC(app); }
+	def visitConditionalThrow(opcode: Opcode.ConditionalThrow) {
+		var conds = emitCmp(app.input0(), true);
+		// TODO: handle multiple conditions for conditional throw
+		emit1(ArchInstrs.FLAG_NO_GAP | I_THROWC | encodeCond(conds.cond1), useExSource(opcode.exception, app.source));
+	}
+	def emitFloatBinop(i: SsaApplyOp, opcode: int) {
+		var d = getVReg(i), u = getVReg(i.input0()), reg = anyReg(d);
+		emit2(opcode | (AM_XMM_OP << AM_SHIFT), ovwv(d, u, reg), use(i.input1()));
+	}
+	def visitFloatAdd(opcode: Opcode.FloatAdd)	{ emitFloatBinop(app, if(opcode.t.is64, I_ADDSD, I_ADDSS)); }
+	def visitFloatSub(opcode: Opcode.FloatSub)	{ emitFloatBinop(app, if(opcode.t.is64, I_SUBSD, I_SUBSS)); }
+	def visitFloatMul(opcode: Opcode.FloatMul)	{ emitFloatBinop(app, if(opcode.t.is64, I_MULSD, I_MULSS)); }
+	def visitFloatDiv(opcode: Opcode.FloatDiv)	{ emitFloatBinop(app, if(opcode.t.is64, I_DIVSD, I_DIVSS)); }
+	def visitFloatBitEq(opcode: Opcode.FloatBitEq) {
+		var is64 = opcode.t.is64;
+		var t1 = newTmp(opcode.t), t2 = newTmp(Int.TYPE);
+		emit2(if(is64, I_PCMPEQQ, I_PCMPEQD) | (AM_XMM_XMM << AM_SHIFT),
+			ovwv(t1, getVReg(app.input0()), Regs.XMM_CLASS),
+			useReg(app.input1()));
+		emit2(I_MOVSD | (AM_REG_XOP << AM_SHIFT), dfnv(t2, Regs.GPR_CLASS), usev(t1, 0));
+		emit2(I_ANDD | (AM_OP_IMM << AM_SHIFT), ovwv(getVReg(app), t2, Regs.GPR_CLASS), useInt(1));
+	}
+	def visitFloatSqrt(opcode: Opcode.FloatSqrt) {
+		emit2(if(opcode.t.is64, I_SQRTSD, I_SQRTSS) | (AM_XMM_OP << AM_SHIFT), dfnReg(app), use(app.input0()));
+	}
+	def visitNullCheck(opcode: Opcode.NullCheck) {
+		if (!Facts.needsNullCheck(app, app.input0())) return;
+		useMrrsd(app.input0(), null, 1, null);
+		useInt(0);
+		useExSource(V3Exception.NullCheck, app.source);
+		return emitN(I_TESTQ | (AM_MRRSD_IMM << AM_SHIFT));
+	}
+	def visitPtrLoad(x: Opcode.PtrLoad) {
+		var lt = x.valType, size = mach.sizeOf(lt);
+		var t = matchMrrsd(app.input0());
+		var opcode: int;
+		match (size) {
+			1 => opcode = if(V3.isSigned(lt), I_MOVBSX, I_MOVBZX) | (AM_REG_MRRSD << AM_SHIFT);
+			2 => opcode = if(V3.isSigned(lt), I_MOVWSX, I_MOVWZX) | (AM_REG_MRRSD << AM_SHIFT);
+			4 => opcode = if(FloatType.?(lt),
+				I_MOVSS | (AM_XMM_MRRSD << AM_SHIFT),
+				I_MOVD | (AM_REG_MRRSD << AM_SHIFT));
+			8 => opcode = if(FloatType.?(lt),
+				I_MOVSD | (AM_XMM_MRRSD << AM_SHIFT),
+				I_MOVQ | (AM_REG_MRRSD << AM_SHIFT));
+			_ => context.fail("invalid size for load");
+		}
+		dfnReg(app);
+		useMrrsd(t);
+		if (!app.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, app.source);
+		return emitN(opcode);
+	}
+	def visitPtrStore(x: Opcode.PtrStore) {
+		var lt = x.valType, size = mach.sizeOf(lt);
+		var t = matchMrrsd(app.input0());
+		useMrrsd(t);
+		var y = app.input1();
+		var opcode: int;
+		if (tryUseImm32(y)) {
+			// store of constant to memory; ignore floating point if imm32
+			match (size) {
+				1 => opcode = I_MOVB;
+				2 => opcode = I_MOVW;
+				4 => opcode = I_MOVD;
+				8 => opcode = I_MOVQ;
+				_ => context.fail("invalid size for store");
+			}
+			opcode |= (AM_MRRSD_IMM << AM_SHIFT);
+		} else {
+			match (size) {
+				1 => opcode = I_MOVB | (AM_MRRSD_REG << AM_SHIFT);
+				2 => opcode = I_MOVW | (AM_MRRSD_REG << AM_SHIFT);
+				4 => opcode = if(FloatType.?(lt),
+					I_MOVSS | (AM_MRRSD_XMM << AM_SHIFT),
+					I_MOVD | (AM_MRRSD_REG << AM_SHIFT));
+				8 => opcode = if(FloatType.?(lt),
+					I_MOVSD | (AM_MRRSD_XMM << AM_SHIFT),
+					I_MOVQ | (AM_MRRSD_REG << AM_SHIFT));
+				_ => context.fail("invalid size for store");
+			}
+			useReg(y);
+		}
+		if (!app.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, app.source);
+		emitN(opcode);
+	}
+	def visitPtrCmpSwp(x: Opcode.PtrCmpSwp) {
+		var t = matchMrrsd(app.input0());
+		useMrrsdConstrained(t, Regs.NOT_RAX);
+		var vi = app.inputs[2].dest;
+		useFixed(vi, Regs.NOT_RAX);
+		var expect = useFixed(app.input1(), Regs.RAX); // expect in RAX as extra operand
+		var size = mach.sizeOf(x.valType);
+		var opcode: int;
+		match (size) {
+			1 => opcode = I_CMPXCHG8;
+			2 => opcode = I_CMPXCHG16;
+			4 => opcode = I_CMPXCHG32;
+			8 => opcode = I_CMPXCHG64;
+			_ => context.fail("invalid size for cmpswp");
+		}
+		if (!app.facts.O_NO_NULL_CHECK) useExSource(V3Exception.NullCheck, app.source);
+		emitN(opcode | (AM_MRRSD_REG << AM_SHIFT));
+		emit1(ArchInstrs.FLAG_NO_GAP | I_SETC | encodeCond(X86_64Conds.Z), dfnReg(app));
+	}
+	def visitAlloc(opcode: Opcode.Alloc) {
+		if (mach.allocSlowStub != null && context.shouldUseGlobalRegAlloc()) {
+			// inline the fast path; references stay in registers across the slow path
+			dfnFixed(app, Regs.RAX);
+			regmap();
+			var size = app.input0();
+			if (SsaConst.?(size)) useImm(SsaConst.!(size).val);
+			else useFixed(size, Regs.NOT_RAX);
+			useExSource(null, app.source);
+			emitN(I_ALLOC);
+		} else if (mach.allocStub != null) {
+			// generate a call to the allocation stub
+			dfnFixed(app, Regs.RAX); // TODO: manual calling convention
+			kill(Regs.ALL);
+			refmap(null);
+			useImm(mach.allocStub);
+			useFixed(app.input0(), Regs.RSI); // TODO: manual calling convention
+			useExSource(null, app.source);
+			emitN(I_CALL);
+		} else {
+			// no allocation stub; emit test allocation
+			emit1(I_TEST_ALLOC | (AM_OP << AM_SHIFT), ovwReg(app, app.input0()));
+		}
+	}
+	def visitCallAddress(opcode: Opcode.CallAddress) {
+		var func = app.input0(), mi: MachInstr;
+		var conv = frame.allocCallerSpace(X86_64CallConv.getForV3Func(mach, opcode.rep));
 
 		// define the return value(s) of the call
-		var rv = getProjections(call);
+		var rv = getProjections(app);
 		for (i < rv.length) {
 			var r = rv[i];
 			if (r != null) dfnFixed(r, conv.calleeRet(i));
@@ -567,15 +579,44 @@ class SsaX86_64Gen extends SsaMachGen {
 		}
 
 		// use the arguments to the call
-		var inputs = call.inputs;
+		var inputs = app.inputs;
 		for (i = 1 + skip; i < inputs.length; i++) {  // input[0] == func
 			useFixed(inputs[i].dest, conv.calleeParam(i - 1));
 		}
-		useExSource(null, call.source);
+		useExSource(null, app.source);
 		emitN(I_CALL);
 	}
-	def emitCallKernel(call: SsaApplyOp, kernel: Kernel) {
-		var rv = getProjections(call);
+	def visitCallerIp(opcode: Opcode.CallerIp)	{ emit1(I_CALLER_IP, dfnReg(app)); }
+	def visitCallerSp(opcode: Opcode.CallerSp)	{ emit1(I_CALLER_SP, dfnReg(app)); }
+	def visitGetThreadPointer(opcode: Opcode.GetThreadPointer) {
+		emit2(I_MOVQ | (AM_REG_OP << AM_SHIFT), dfnReg(app), putOperand(Operand.Use(null, Regs.THREAD_GPR)));
+	}
+	def visitSetThreadPointer(opcode: Opcode.SetThreadPointer) {
+		emit2(I_MOVQ | (AM_REG_OP << AM_SHIFT), putOperand(Operand.Def(null, Regs.THREAD_GPR)), useReg(app.input0()));
+	}
+	def visitSafepointPoll(opcode: Opcode.SafepointPoll) {
+		// The local allocators keep nothing in registers across a poll.
+		if (context.shouldUseGlobalRegAlloc()) regmap();
+		else { kill(Regs.ALL); refmap(null); }
+		useExSource(null, app.source);
+		emitN(I_SAFEPOINT);
+	}
+	def visitKillRegisters(opcode: Opcode.KillRegisters) {
+		kill(Regs.ALL);
+		refmap(null); // TODO: refmap should not be necessary for kill
+		emitN(I_KILL_REGS);
+	}
+	def visitForceGc(opcode: Opcode.ForceGc) {
+		if (mach.gcStub == null) return; // no runtime GC; nop
+		// generate a call to the forced-GC stub
+		kill(Regs.ALL);
+		refmap(null);
+		useImm(mach.gcStub);
+		useExSource(null, app.source);
+		emitN(I_CALL);
+	}
+	def visitCallKernel(opcode: Opcode.CallKernel) {
+		var rv = getProjections(app);
 		// define the return value(s) of the call
 		for (i < rv.length) {
 			var r = rv[i];
@@ -583,32 +624,26 @@ class SsaX86_64Gen extends SsaMachGen {
 		}
 		kill(Regs.ALL);
 		// use the arguments to the call
-		var inputs = call.inputs;
+		var inputs = app.inputs;
 		for (i < inputs.length) {
 			useFixed(inputs[i].dest, X86_64Common.KERNEL_PARAM_REGS[i]);
 		}
 		// the Darwin kernel returns a third result, the flags, if it is used
-		var flags = kernel == Kernel.DARWIN && rv.length > 2 && rv[2] != null;
+		var flags = opcode.kernel == Kernel.DARWIN && rv.length > 2 && rv[2] != null;
 		emitN(if(flags, I_SYSCALL_FLAGS, I_SYSCALL));
 	}
-	def emitReturnTo(i: SsaApplyOp) {
-		var rtypes = Tuple.toTypeArray(i.op.typeArgs[0]);
+	def visitReturnTo(opcode: Opcode.ReturnTo) {
+		var rtypes = Tuple.toTypeArray(opcode.returnType);
 		var conv = frame.allocCallerSpace(X86_64CallConv.getForV3Types(mach, TypeUtil.NO_TYPES, rtypes));
-		for (j = 1; j < i.inputs.length; j++) {
-			var r = i.inputs[j].dest;
+		for (j = 1; j < app.inputs.length; j++) {
+			var r = app.inputs[j].dest;
 			useFixed(r, conv.calleeRet(j - 1));
 		}
-		useFixed(i.inputs[0].dest, Regs.RBX); // RBX is unused in Virgil calling convention
+		useFixed(app.inputs[0].dest, Regs.RBX); // RBX is unused in Virgil calling convention
 		emitN(I_RETTO);
 	}
-	def emitShift(i: SsaApplyOp, opcode: int) {
-		// XXX: match x << (y & mask)
-		var yval = m.intbinop(i);
-		if (MATCH_OP_I && m.yconst) {
-			var shiftor = if(m.wide, u6.view(m.ylong), u5.view(m.yint));
-			return emit2(opcode | (AM_OP_IMM << AM_SHIFT), ovwReg(i, m.x), useInt(shiftor));
-		}
-		return emit2(opcode | (AM_OP << AM_SHIFT), ovwRegFixed(i, m.x, Regs.NOT_RCX), useFixed(m.y, Regs.RCX));
+	def visitTupleGetElem(opcode: Opcode.TupleGetElem) {
+		// do nothing; calls will define their projections
 	}
 	def useAtWidth(is64: bool, i: SsaInstr) {
 		if (is64 && getVReg(i).regClass == RegClass.I32) useReg(i);
@@ -699,25 +734,10 @@ class SsaX86_64Gen extends SsaMachGen {
 		}
 		return (apply, 1);
 	}
-	def emitIntBinop(opcode: int, i: SsaApplyOp) {
-		var t = selectWidth(i, opcode);
-		emitSimpleBinop(t.0, t.1, i, m.intbinop(i));
-	}
-	def emitSimpleBinop(opcode: int, is64: bool, i: SsaApplyOp, unused: int) {
-		// XXX: select better left operand using liveness
-		ovwReg(i, m.x);
-		if (tryUseImm32(m.y)) {
-			opcode |= (AM_OP_IMM << AM_SHIFT);
-		} else { // XXX: cover loads with mrrsd operand
-			opcode |= (AM_REG_OP << AM_SHIFT);
-			useAtWidth(is64, m.y);
-		}
-		emitN(opcode);
-	}
-	def visitThrow(block: SsaBlock, i: SsaThrow) {
+	def visitThrow(i: SsaThrow) {
 		emit1(I_THROW, useExSource(i.exception, i.source));
 	}
-	def visitIf(block: SsaBlock, i: SsaIf) {
+	def visitIf(i: SsaIf) {
 		var key = i.input0(), conds = emitCmp(key, true), succ = i.block().succ;
 		var s0 = succ(0).dest, s1 = succ(1).dest, target: SsaBlock, jmp: SsaBlock;
 		var fallthru: SsaBlock;
@@ -747,14 +767,14 @@ class SsaX86_64Gen extends SsaMachGen {
 	def emitCondJump(cond: X86_64Cond, target: SsaBlock) {
 		emit1(ArchInstrs.FLAG_NO_GAP | I_JC | encodeCond(cond), useLabel(target));
 	}
-	def visitSwitch(block: SsaBlock, i: SsaSwitch) {
+	def visitSwitch(i: SsaSwitch) {
 		var size = mach.sizeOf(i.keyType);
 		useReg(i.input0());
 		useScratch(RegClass.I32);
-		for (s in block.succs()) useLabel(s.dest);
+		for (s in i.block().succs()) useLabel(s.dest);
 		emitN(if(size > 4, I_SWITCHQ, I_SWITCHD));
 	}
-	def visitGoto(block: SsaBlock, i: SsaGoto) {
+	def visitGoto(i: SsaGoto) {
 		var target = i.target();
 		if (!blocks.isImmediatelyAfter(context.block, target)) {
 			emit1(I_JMP, useLabel(target));  // jump to block if not successor
@@ -768,8 +788,8 @@ class SsaX86_64Gen extends SsaMachGen {
 		if (regSet.isStack(dst.constraint)) {
 			if (regSet.isStack(src.constraint)) {
 				var opcode = moveOpcode(regClass);
-				emit2(opcode | (AM_REG_OP << AM_SHIFT), op(Operand.Def(null, Regs.SCRATCH_GPR)), op(src));
-				emit2(opcode | (AM_OP_REG << AM_SHIFT), op(dst), op(Operand.Use(null, Regs.SCRATCH_GPR)));
+				emit2(opcode | (AM_REG_OP << AM_SHIFT), putOperand(Operand.Def(null, Regs.SCRATCH_GPR)), putOperand(src));
+				emit2(opcode | (AM_OP_REG << AM_SHIFT), putOperand(dst), putOperand(Operand.Use(null, Regs.SCRATCH_GPR)));
 			} else {
 				var opcode: int;
 				match (regClass) {
@@ -778,7 +798,7 @@ class SsaX86_64Gen extends SsaMachGen {
 					F64 => opcode = I_MOVSD | (AM_OP_XMM << AM_SHIFT);
 					_ => opcode = I_MOVQ | (AM_OP_REG << AM_SHIFT);
 				}
-				emit2(opcode, op(dst), op(src));
+				emit2(opcode, putOperand(dst), putOperand(src));
 			}
 		} else {
 			var opcode: int;
@@ -788,14 +808,14 @@ class SsaX86_64Gen extends SsaMachGen {
 				F64 => opcode = I_MOVSD | (AM_XMM_OP << AM_SHIFT);
 				_ => opcode = I_MOVQ | (AM_REG_OP << AM_SHIFT);
 			}
-			emit2(opcode, op(dst), op(src));
+			emit2(opcode, putOperand(dst), putOperand(src));
 		}
 	}
 	def genMoveConstStack(val: SsaConst, dst: Operand.Def, regClass: RegClass) {
 		var isImm32 = tryUseImm32(val), immOp = if(isImm32, popLastOperand());
 		if (isImm32) { // emit move immediate directly into stack
 			var opcode = moveOpcode(regClass);
-			emit2(opcode | (AM_OP_IMM << AM_SHIFT), op(dst), op(immOp));
+			emit2(opcode | (AM_OP_IMM << AM_SHIFT), putOperand(dst), putOperand(immOp));
 			return;
 		}
 		var scratch = Regs.SCRATCH_GPR;
@@ -814,40 +834,26 @@ class SsaX86_64Gen extends SsaMachGen {
 			F32 => {
 				var scratch = Regs.SCRATCH_GPR;
 				genMoveConstReg(val, Operand.Def(null, scratch), RegClass.I32);
-				emit2(I_MOVSS | (AM_XMM_REG << AM_SHIFT), op(dst), op(Operand.Use(null, scratch)));
+				emit2(I_MOVSS | (AM_XMM_REG << AM_SHIFT), putOperand(dst), putOperand(Operand.Use(null, scratch)));
 			}
 			F64 => {
 				var scratch = Regs.SCRATCH_GPR;
 				genMoveConstReg(val, Operand.Def(null, scratch), RegClass.I64);
-				emit2(I_MOVSD | (AM_XMM_REG << AM_SHIFT), op(dst), op(Operand.Use(null, scratch)));
+				emit2(I_MOVSD | (AM_XMM_REG << AM_SHIFT), putOperand(dst), putOperand(Operand.Use(null, scratch)));
 			}
 			_ => {
 				var opcode = if(regClass == RegClass.I32, I_MOVD, I_MOVQ);
 				if (isImm32) {
-					emit2(opcode | (AM_OP_IMM << AM_SHIFT), op(dst), op(immOp));
+					emit2(opcode | (AM_OP_IMM << AM_SHIFT), putOperand(dst), putOperand(immOp));
 				} else {
 					match (val.val) {
 						x: Addr => opcode = if(mach.codeRegion.refSize == 4, I_MOVD, I_MOVQ);
 						_ => ; // ?
 					}
-					emit2(opcode | (AM_OP_IMM << AM_SHIFT), op(dst), op(Operand.Immediate(val.val)));
+					emit2(opcode | (AM_OP_IMM << AM_SHIFT), putOperand(dst), putOperand(Operand.Immediate(val.val)));
 				}
 			}
 		}
-	}
-
-	def emitFloatBinop(i: SsaApplyOp, opcode: int) {
-		var d = getVReg(i), u = getVReg(i.input0()), reg = anyReg(d);
-		emit2(opcode | (AM_XMM_OP << AM_SHIFT), ovwv(d, u, reg), use(i.input1()));
-	}
-	def emitSetC(dreg: VReg, conds: X86_64CondPair) {
-		var opcode = ArchInstrs.FLAG_NO_GAP | I_SETC, gloc = Regs.GPR_CLASS;
-		if (conds.cond2 == null) return emit1(opcode | encodeCond(conds.cond1), dfnv(dreg, gloc));
-		// emit multiple conditions, and/or them together
-		var t1 = newTmp(Bool.TYPE), t2 = newTmp(Bool.TYPE);
-		emit1(opcode | encodeCond(conds.cond1), dfnv(t1, gloc));
-		emit1(opcode | encodeCond(conds.cond2), dfnv(t2, gloc));
-		emit2(if(conds.and, I_ANDD, I_ORD) | (AM_REG_OP << AM_SHIFT), ovwv(dreg, t1, gloc), usev(t2, 0));
 	}
 
 	def assemble(opcode: int, a: Array<Operand>) {
@@ -1443,7 +1449,7 @@ class SsaX86_64Gen extends SsaMachGen {
 							target = true;
 							break;
 						}
-						RefMap(lp, o) => {
+						RefMap(lp, o, regMap) => {
 							livepoint = lp;
 							outgoing = o;
 						}
@@ -1507,17 +1513,82 @@ class SsaX86_64Gen extends SsaMachGen {
 				asm.movq_r_r(X86_64Regs.RSP, X86_64Regs.RBX);
 				asm.ret();
 			}
+			I_ALLOC => {
+				// rax = [cur]; r15 = rax + size; if (r15 > [end]) slow; [cur] = r15
+				var scratch = Regs.toGpr(Regs.SCRATCH_GPR), rax = X86_64Regs.RAX;
+				var cur = X86_64AddrRef.new(null, null, 1, CiRuntimeModule.HEAP_CUR_LOC, true);
+				var end = X86_64AddrRef.new(null, null, 1, CiRuntimeModule.HEAP_END_LOC, true);
+				var d = X86_64DeferredCall.new(asm.newLabel(), mach.allocSlowStub, getSource(a));
+				d.hasArg = true;
+				for (o in a) match (o) {
+					RefMap(l, outgoing, regMap) => d.livepoint = l;
+					Immediate(val) => d.argImm = Int.unbox(val);
+					Use(vreg, assignment) => d.argReg = loc_r(assignment);
+					_ => ;
+				}
+				asm.movq_r_m(rax, cur);
+				if (d.argReg != null) {
+					asm.movd_r_r(scratch, d.argReg);
+					asm.add_r_r(scratch, rax);
+				} else {
+					asm.lea(scratch, rax.plus(d.argImm));
+				}
+				asm.cmp_r_m(scratch, end);
+				if (CLOptions.RT_TEST_GC.get()) asm.jmp_rel_far(d.label);
+				else asm.jc_rel_far(X86_64Conds.A, d.label);
+				asm.movq_m_r(cur, scratch);
+				deferCall(d);
+			}
+			I_SAFEPOINT => {
+				// cmpl [thread], 0; jne slow
+				var d = X86_64DeferredCall.new(asm.newLabel(), mach.safepointStub, getSource(a));
+				for (o in a) match (o) { RefMap(l, outgoing, regMap) => d.livepoint = l; _ => ; }
+				asm.d.cmp_m_i(X86_64Addr.new(Regs.toGpr(Regs.THREAD_GPR), null, 1, 0), 0);
+				asm.jc_rel_far(X86_64Conds.NZ, d.label);
+				deferCall(d);
+			}
 			I_KILL_REGS => {
-				for (i in X86_64RegSet.SET.regSets[X86_64RegSet.GPR_CLASS]) {
+				for (i in regSet.regSets[X86_64RegSet.GPR_CLASS]) {
 					asm.movq_r_i(loc_r(i), 0);
 				}
-				for (i in X86_64RegSet.SET.regSets[X86_64RegSet.XMM_CLASS]) {
+				for (i in regSet.regSets[X86_64RegSet.XMM_CLASS]) {
 					var r = loc_s(i);
 					asm.xorpd_s_s(r, r);
 				}
 			}
 			_ => return invalidOpcode(opcode);
 		}
+	}
+	// Defers {d} to the end of the method, returning to the current position.
+	def deferCall(d: X86_64DeferredCall) {
+		d.ret = asm.pos();
+		deferredCalls.put(d);
+	}
+	// Emits each deferred call: the argument, if any, goes in the upper half of the scratch register
+	// and the register map in the lower half, for a stub that saves all registers.
+	def assembleDeferred() {
+		var scratch = Regs.toGpr(Regs.SCRATCH_GPR);
+		for (i < deferredCalls.length) {
+			var d = deferredCalls[i], bits = if(d.livepoint >= 0, regMap(d.livepoint));
+			asm.bind(d.label);
+			if (d.hasArg) {
+				if (d.argReg != null) asm.movd_r_r(scratch, d.argReg);
+				else asm.movd_r_i(scratch, d.argImm);
+				asm.shl_r_i(scratch, 32);
+				if (bits != 0) asm.or_r_i(scratch, bits);
+			} else {
+				asm.movd_r_i(scratch, bits);
+			}
+			asm.callr_v3(d.stub);
+			if (rtsrc != null && d.source != null) rtsrc.recordReturnSource(asm.mw.offset(), d.source);
+			if (d.livepoint >= 0 && mach.runtime.gc != null) {
+				var off = asm.mw.offset();
+				var entry = buildStackMap(off, null, d.livepoint);
+				if (entry >= 0) mach.runtime.gc.recordStackRefMap(off, d.source, entry);
+			}
+			asm.jmp_rel(d.ret - asm.pos());
+		}
+		deferredCalls.length = 0;
 	}
 	def recordReturnSource(a: Array<Operand>) {
 		if (rtsrc == null) return;
@@ -1806,6 +1877,8 @@ class X86InstrBuffer extends ArchInstrBuffer {
 			I_SYSCALL_FLAGS => name = "syscall.flags";
 			I_RETTO => name = ".retto";
 			I_KILL_REGS => name = ".kill";
+			I_ALLOC => name = ".alloc";
+			I_SAFEPOINT => name = ".safepoint";
 			_ => {
 				return putSimpleInstr(indent, i);
 			}
@@ -1886,4 +1959,12 @@ class X86_64CondPair(cond1: X86_64Cond, and: bool, cond2: X86_64Cond) {
 		if (cond2 != null) return X86_64CondPair.new(cond1.negate, !and, cond2.negate);
 		return X86_64CondPair.new(cond1.negate, false, null);
 	}
+}
+// A call from the end of a method to a stub that saves all registers, returning to {ret}.
+class X86_64DeferredCall(label: X86_64Label, stub: Addr, source: Source) {
+	var ret: int;
+	var livepoint = -1;		// register map of the references live across the call
+	var hasArg: bool;		// an argument in {argReg}, or {argImm} if null
+	var argReg: X86_64Gpr;
+	var argImm: int;
 }

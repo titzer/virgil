@@ -147,6 +147,18 @@ class MachRegSet {
 			for (r in rs) matrix[r, i] = true;
 		}
 	}
+	// Returns a copy of this register set with {reg} removed from every register set,
+	// so that neither register allocation nor code generation will use it.
+	def without(reg: byte) -> MachRegSet {
+		var sets = Array<Array<byte>>.new(regSets.length);
+		for (i < sets.length) {
+			var rs = regSets[i];
+			sets[i] = if(rs == null || i == reg, rs, Arrays.filter(rs, byte.!=(_, reg)));
+		}
+		var result = MachRegSet.new(physRegs, sets, names, regClasses, scratch, callerStart, calleeStart);
+		Arrays.copyInto(colorReserve, result.colorReserve, 0);
+		return result;
+	}
 	// Returns the number of registers of {regClass} that graph coloring may assign.
 	def numColors(regClass: RegClass) -> int {
 		return regSets[regClasses[regClass.tag]].length - colorReserve[regClass.tag];
@@ -235,7 +247,8 @@ type Operand {
 	case Def(vreg: VReg, constraint: int);
 	case DefSlot(regClass: RegClass, constraint: int);
 	case Kill(constraint: int);
-	case RefMap(livepoint: int, outgoing: MachCallConv);
+	// Records the references live at this point; {regMap} if they may stay in registers across it.
+	case RefMap(livepoint: int, outgoing: MachCallConv, regMap: bool);
 	case Overwrite(dst: VReg, src: VReg, constraint: int);
 	case Label(block: SsaBlock, label: Label);
 	case ExSource(ex: string, source: Source);
@@ -301,7 +314,7 @@ def CACHED_INT_IMMEDIATES = [
 ];
 
 // Basic algorithm for code generation.
-class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: MachDataWriter) {
+class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: MachDataWriter) extends SsaInstrVisitor {
 	def operands = Vector<Operand>.new();
 	def vars = Vector<VReg>.new();
 	var lowestMark: int;
@@ -310,7 +323,9 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def instrs = Vector<ArchInstr>.new();
 	var liveness: BitMatrix;
 	var numLivepoints = 0;
-	def livepoints = Vector<(SsaBlock, ArchInstr, Operand.RefMap)>.new();
+	def livepoints = Vector<(SsaBlock, ArchInstr, Operand.RefMap)>.new();		// kill points
+	def regMapPoints = Vector<(SsaBlock, ArchInstr, Operand.RefMap)>.new();	// livepoints with {regMap}
+	def regMaps = Vector<int>.new();		// registers holding references, by livepoint
 	var first: ArchInstr;
 	var last: ArchInstr;
 	var cursor: ArchInstr;
@@ -334,6 +349,8 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		this.liveness = BitMatrix.new(if(order != null, order.length, 1), 32); // XXX: reuse?
 		this.numLivepoints = 0;
 		this.livepoints.length = 0;
+		this.regMapPoints.length = 0;
+		this.regMaps.length = 0;
 		this.first = null;
 		this.cursor = null;
 		this.frame = frame;
@@ -343,7 +360,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	}
 	def generate(m: IrMethod, frame: MachFrame) {
 		context.enterMethod(m);
-		var blocks = Ssa.computeBlockOrder(m.ssa, false, true);
+		var blocks = Ssa.computeBlockOrder(m.ssa, false);
 		reset(m.ssa, blocks, frame);
 		if (CLOptions.PRINT_CFG.get()) {
 			var buf = TerminalBuffer.new();
@@ -392,15 +409,19 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def finishLoopLiveness(info: SsaBlockInfo) {
 		// Propagate liveness from the loop header to all live points
 		// contained in the loop.
+		finishLoopLivepoints(info, livepoints);
+		finishLoopLivepoints(info, regMapPoints);
+		// Propagate the liveness to the blocks in this loop.
+		for (i = info.srpo_num + 1; i < info.loop.end; i++) {
+			liveness.or(i, info.srpo_num);
+		}
+	}
+	private def finishLoopLivepoints(info: SsaBlockInfo, lps: Vector<(SsaBlock, ArchInstr, Operand.RefMap)>) {
 		var end = info.loop.end;
-		for (i = livepoints.length - 1; i >= 0; i--) {	// process newest first
-			var t = livepoints[i], block = t.0;
+		for (i = lps.length - 1; i >= 0; i--) {	// process newest first
+			var t = lps[i], block = t.0;
 			if (block.info.srpo_num >= end) break;  // rely on backwards codegen order
 			liveness.or(order.length + t.2.livepoint, info.srpo_num);
-		}
-		// Propagate the liveness to the blocks in this loop.
-		for (i = info.srpo_num + 1; i < end; i++) {
-			liveness.or(i, info.srpo_num);
 		}
 	}
 	def gatherLivenessForBlock(block: SsaBlock) {
@@ -440,31 +461,26 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	}
 	def selectInstructions(block: SsaBlock, i: SsaLink) {
 		// Dispatch to appropriate architecture-specific routine.
-		match (i) {
-			x: SsaApplyOp => visitApply(block, x);
-			x: SsaGoto => {
-				// Emit SSA-resolution moves for the successor if necessary.
-				emitPhiResolutionMoves(block, x.succs[0]);
-				visitGoto(block, x);
-			}
-			x: SsaIf => visitIf(block, x);
-			x: SsaReturn => visitReturn(block, x);
-			x: SsaSwitch => visitSwitch(block, x);
-			x: SsaThrow => visitThrow(block, x);
-			x: SsaCheckpoint => visitCheckpoint(x);
-			x: SsaNewVar => visitNewVar(x);
-			x: SsaDeleteVar => visitDeleteVar(x);
-			x: SsaUpdateVar => visitUpdateVar(x);
-			x: SsaProbe => ; // do nothing
-			_ => context.fail("invalid instruction type");
-		}
+		if (!SsaInstr.?(i)) return context.fail("invalid instruction type");
+		// Emit SSA-resolution moves for the successor of a goto if necessary.
+		if (SsaGoto.?(i)) emitPhiResolutionMoves(block, SsaGoto.!(i).succs[0]);
+		visit(SsaInstr.!(i));
+	}
+	def visitProbe(x: SsaProbe) {
+		// do nothing
+	}
+	def visitDefault(i: SsaInstr) {
+		context.fail("invalid instruction type");
+	}
+	def visitDefaultOp(op: Operator) {
+		context.fail1("unexpected opcode %s", op.opcode.name);
 	}
 	def visitCheckpoint(x: SsaCheckpoint) {
 		var label = Label.new();
-		emit2(ArchInstrs.ARCH_SOURCELINE, op(Operand.Label(null, label)), op(Operand.ExSource(null, x.source)));
+		emit2(ArchInstrs.ARCH_SOURCELINE, putOperand(Operand.Label(null, label)), putOperand(Operand.ExSource(null, x.source)));
 	}
 	def visitNewVar(x: SsaNewVar) {
-		op(Operand.NewVar(x.name, x.vtype));
+		putOperand(Operand.NewVar(x.name, x.vtype));
 		if (x.index != -1) useInt(x.index);
 		for (input in x.inputs) use(input.dest);
 		emitN(ArchInstrs.ARCH_NEWVAR);
@@ -558,7 +574,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		for (o in i.operands) match (o) {
 			Def(vreg, constraint) => {
 				if (state > DEFS) context.fail("out of order def");
-				liveness[row, vreg.varNum] = false;
+				if (vreg != null) liveness[row, vreg.varNum] = false;
 				state = DEFS;
 			}
 			Overwrite(dst, use, constraint) => {
@@ -571,7 +587,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 				if (state > KILLS) context.fail("out of order kill");
 				state = KILLS;
 			}
-			RefMap(livepoint, outgoing) => {
+			RefMap(livepoint, outgoing, regMap) => {
 				if (state > REFMAP) context.fail("out of order refmap");
 				if (livepoint >= 0) {
 					var index = order.length + livepoint;
@@ -582,12 +598,14 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 						liveness.renderRow(index, buf);
 						buf.outt();
 					}
-					livepoints.put((context.block, i, Operand.RefMap.!(o)));
+					var t = (context.block, i, Operand.RefMap.!(o));
+					if (regMap) regMapPoints.put(t);
+					else livepoints.put(t);
 				}
 				state = REFMAP;
 			}
 			Use(vreg, constraint) => {
-				liveness[row, vreg.varNum] = true;
+				if (vreg != null) liveness[row, vreg.varNum] = true;
 				state = USES;
 			}
 			_ => ;
@@ -646,6 +664,9 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		if (CLOptions.PRINT_STACKMAP.val) Terminal.put1("buildRefMap lp=%d\n", lp);
 		liveness.row(index).apply(setRefMapSlot, builder);
 		return builder.finishRefMap();
+	}
+	def regMap(livepoint: int) -> int {
+		return if(livepoint < regMaps.length, regMaps[livepoint]);
 	}
 	def setRefMapSlot(vnum: int, builder: MachRefMapBuilder) {
 		var vreg = vars[vnum];
@@ -745,7 +766,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		if (vreg.isConst()) {
 			genMoveConstReg(SsaConst.!(vreg.ssa), Operand.Def(vreg, reg), vreg.regClass);
 		} else {
-			emit1(ArchInstrs.ARCH_RESTORE, op(Operand.Def(vreg, reg)));
+			emit1(ArchInstrs.ARCH_RESTORE, putOperand(Operand.Def(vreg, reg)));
 		}
 	}
 
@@ -856,7 +877,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 					var u = l.src;
 					if (SsaApplyOp.?(u)) {
 						match (SsaApplyOp.!(u).op.opcode) {
-							TupleGetElem(index) => proj[index] = u;
+							TupleGetElem(_, index) => proj[index] = u;
 							_ => ;
 						}
 					}
@@ -881,7 +902,12 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		operands.put(Operand.Kill(constraint));
 	}
 	def refmap(conv: MachCallConv) {
-		operands.put(Operand.RefMap(newLivepoint(), conv));
+		operands.put(Operand.RefMap(newLivepoint(), conv, false));
+	}
+	// References may stay in registers across this point, which must be a call to a stub that
+	// saves all registers in its frame, where the collector finds them through the register map.
+	def regmap() {
+		operands.put(Operand.RefMap(newLivepoint(), null, true));
 	}
 	def useAll(array: Array<SsaDfEdge>, start: int) {
 		for (j = start; j < array.length; j++) use(array[j].dest);
@@ -901,8 +927,8 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def usev0(vreg: VReg) {
 		operands.put(Operand.Use(upref(vreg), 0));
 	}
-	def op(op: Operand) {
-		operands.put(op);
+	def putOperand(o: Operand) {
+		operands.put(o);
 	}
 	def useReg(i: SsaInstr) {
 		var vreg = getVReg(i);
@@ -1023,9 +1049,6 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		if (order.length == 1) return true;
 		return getVReg(i).block == curBlock;
 	}
-	def isSigned(op: Operator) -> bool {
-		return IntType.!(op.typeArgs[0]).signed;
-	}
 
 	// Instruction selection.
 	def visitEntry(params: Array<SsaParam>) {
@@ -1049,7 +1072,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		for (j < conv.returnTypes.length) if (conv.callerRet(j) == loc) return true;
 		return false;
 	}
-	def visitReturn(block: SsaBlock, i: SsaReturn) {
+	def visitReturn(i: SsaReturn) {
 		for (j < i.inputs.length) useFixed(i.inputs[j].dest, frame.conv.callerRet(j));
 		emitN(ArchInstrs.ARCH_RET);
 	}
@@ -1065,7 +1088,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 			if (!SsaApplyOp.?(l.src)) continue;
 			var apply = SsaApplyOp.!(l.src);
 			match (apply.op.opcode) {
-				TupleGetElem(index) => r[index] = apply;
+				TupleGetElem(_, index) => r[index] = apply;
 				_ => ;
 			}
 		}
@@ -1105,11 +1128,6 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def genMoveLocLoc(src: Operand.Use, dst: Operand.Def, regClass: RegClass);
 	def genMoveConstReg(val: SsaConst, dst: Operand.Def, regClass: RegClass);
 	def genMoveConstStack(val: SsaConst, dst: Operand.Def, regClass: RegClass);
-	def visitApply(block: SsaBlock, i: SsaApplyOp);
-	def visitThrow(block: SsaBlock, i: SsaThrow);
-	def visitIf(block: SsaBlock, i: SsaIf);
-	def visitSwitch(block: SsaBlock, i: SsaSwitch);
-	def visitGoto(block: SsaBlock, target: SsaGoto);
 	def assemble(opcode: int, x: Array<Operand>);
 }
 // Helper class for rendering architecture-specific machine instructions.
@@ -1307,8 +1325,8 @@ class ArchInstrBuffer(codegen: SsaMachGen, prog: Program, regSet: MachRegSet) ex
 				blue().puts("kill").end();
 				putConstraint(constraint);
 			}
-			RefMap(livepoint, outgoing) => {
-				blue().puts("refmap").end();
+			RefMap(livepoint, outgoing, regMap) => {
+				blue().puts(if(regMap, "regmap", "refmap")).end();
 				if (livepoint >= 0) putd(livepoint);
 			}
 			Overwrite(dst, src, constraint) => {
@@ -1359,6 +1377,7 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 	var ri_gc: IrMethod;
 	var ri_signal: IrMethod;
 	def context = SsaContext.new(compiler, prog);
+	def threadRegister = mach.runtime.typeCon.threadRegister;
 	new() {
 		if (CLOptions.RT_GC.get()) {
 			mach.allocStub = Addr.new(mach.codeRegion, null, 0);
@@ -1369,6 +1388,10 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 		if (alwaysGc && ri_gc == null) alwaysGc = false;
 		ri_signal = mach.runtime.getRiSignal();
 		if (ri_signal != null) mach.signalStub = Addr.new(mach.codeRegion, null, 0);
+		if (mach.usesSafepoints()) mach.safepointStub = Addr.new(mach.codeRegion, null, 0);
+		if (ri_gc != null && mach.runtime.getRiGcRegs() != null && !CLOptions.IR_ALLOC.get()) {
+			mach.allocSlowStub = Addr.new(mach.codeRegion, null, 0);
+		}
 	}
 	// Generate all code, beginning with the entrypoint
 	def genAllCode() {
@@ -1390,6 +1413,20 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 			w.bind(mach.gcStub);
 			genGcStub();
 			w.bindSize(mach.gcStub);
+		}
+		// Generate the shared slow path of safepoint polls
+		if (mach.safepointStub != null) {
+			w.atEnd().align(mach.code.addrAlign.size);
+			w.bind(mach.safepointStub);
+			genSafepointStub();
+			w.bindSize(mach.safepointStub);
+		}
+		// Generate the shared slow path of inline allocations
+		if (mach.allocSlowStub != null) {
+			w.atEnd().align(mach.code.addrAlign.size);
+			w.bind(mach.allocSlowStub);
+			genAllocSlowStub();
+			w.bindSize(mach.allocSlowStub);
 		}
 
 		// Generate code for SSA methods
@@ -1446,6 +1483,8 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 	def genEntryStub();
 	def genAllocStub();
 	def genGcStub();
+	def genAllocSlowStub() { context.fail("inline allocation not supported on this target"); }
+	def genSafepointStub() { context.fail("safepoints not supported on this target"); }
 	def genCodeFromSsa();
 	def genSignalHandlerStub();
 	def genFatalStub(ex: string, addr: Addr);
