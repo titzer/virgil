@@ -83,7 +83,7 @@ function do_int_test() {
     fi
 
     BEFORE=$V3C_OPTS
-    V3C_OPTS="$V3C_OPTS $HEAP -shadow-stack-size=1m"
+    V3C_OPTS="$V3C_OPTS $HEAP"
     QUIET_COMPILE=1
     compile_aeneas $AENEAS_TEST $OUT $target
     V3C_OPTS="$BEFORE"
