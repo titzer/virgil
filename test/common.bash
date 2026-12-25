@@ -205,11 +205,9 @@ function run_io_test() {
 	    diff $test.$check $P.$check | tee $P.$check.diff
 	    DIFF=${PIPESTATUS[0]}
 	    if [ "$DIFF" != 0 ]; then
-		if [ -f failures.$target ]; then
-		    grep $test failures.$target
-		    if [ $? = 0 ]; then
-			continue # test was found in expected failures
-		    fi
+		# Expected failures can be listed for a target, or for one runner of a target.
+		if cat failures.$target failures.${R#run-} 2> /dev/null | grep $test; then
+		    continue
 		fi
 		trace_test_fail $P.$check.diff
 		return 1
@@ -472,7 +470,7 @@ function get_io_targets() {
 		result="$result jar"
 		;;
 	    wasm)
-		result="$result wasm-wave" #TODO: wasm-linux
+		result="$result wasm-wave wasm-wasi1" #TODO: wasm-linux
 		;;
             wasm-gc)
                 result="$result wasm-gc-wasi1"

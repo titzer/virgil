@@ -108,6 +108,12 @@ Pointers to read-write pointers, which are updated by compiled code and the runt
  * `SHADOW_STACK_CUR_PTR` - (location of) read-write pointer to the current shadow stack top
  * `SHADOW_STACK_END_PTR` - (location of) read-write pointer to the end of the current shadow stack
 
+### Shadow stack
+
+Targets that cannot walk their execution stack, such as linear-memory Wasm, save references that are live across a safepoint to a *shadow stack*.
+It is enabled by `-rt.gc`, has a default size of 1MB, and can be sized with `-shadow-stack-size=<size>` or `-shadow-stack-percent=<percent of heap>`.
+The region is placed at the end of memory, so that overflowing it traps.
+
 ### Encoding of `CiRuntime` metadata
 
 The compiler and runtime must agree on the *encoding*, i.e. the binary format of all metadata.
