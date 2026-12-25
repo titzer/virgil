@@ -41,9 +41,31 @@ function compile_gc_shard() {
     while [ $i -le $# ]; do
 	local args=${@:$i:$SHARDING}
         echo "TESTS=$args" > $T/compile-shard.$i
-        echo CMD=$AENEAS_TEST -symbols -output=$T -target=$target-test -rt.tagged-refs -rt.gc -rt.gctables -rt.test-gc -rt.sttables -set-exec=false -shadow-stack-size=$sstack -heap-size=10k "$RT_OPT" -multiple >> $T/compile-shard.$i
-	run_v3c "" -symbols -output=$T -target=$target-test -rt.tagged-refs -rt.gc -rt.gctables -rt.test-gc -rt.sttables -set-exec=false -shadow-stack-size=$sstack -heap-size=10k "$RT_OPT" -multiple $args
+        echo CMD=$AENEAS_TEST -symbols -output=$T -target=$target-test -rt.tagged-refs -rt.gc -rt.gctables -rt.test-gc -rt.sttables -redef-field=RiGc.paranoid=true -verify-spills -set-exec=false -shadow-stack-size=$sstack -heap-size=10k "$RT_OPT" -multiple >> $T/compile-shard.$i
+	run_v3c "" -symbols -output=$T -target=$target-test -rt.tagged-refs -rt.gc -rt.gctables -rt.test-gc -rt.sttables -redef-field=RiGc.paranoid=true -verify-spills -set-exec=false -shadow-stack-size=$sstack -heap-size=10k "$RT_OPT" -multiple $args
 	i=$(($i + $SHARDING))
+    done
+}
+
+# Run the tests on each engine configured for the target. WASI engines only have
+# access to files under the current directory.
+function run_wasm_int_test() {
+    local runners=$(get_io_runners $target)
+    if [ "$runners" = "" ]; then
+	echo "${YELLOW}skipped${NORM}"
+	return 0
+    fi
+    echo
+    for runner in $runners; do
+	local tname=${runner##*/run-}
+	if [[ "$tname" =~ @wizeng ]]; then
+	    continue # TODO: too slow
+	fi
+	print_status Running $tname Aeneas
+	(cd $VIRGIL_LOC/test/core && $runner $T Aeneas.v3 -test -ra *.v3) | tee $T/Aeneas-gc.$tname.out | $PROGRESS
+	if [ "${PIPESTATUS[*]}" != "0 0 0" ]; then
+	    exit 1 # the engine may have failed without producing any test results
+	fi
     done
 }
 
@@ -67,7 +89,9 @@ function do_int_test() {
     V3C_OPTS="$BEFORE"
 
     print_status Testing "$target $HEAP" Aeneas
-    if [ -x $CONFIG/run-$target ]; then
+    if [[ "$target" =~ ^wasm ]]; then
+	run_wasm_int_test
+    elif [ -x $CONFIG/run-$target ]; then
 	$T/Aeneas -test -ra $VIRGIL_LOC/test/core/*.v3 | tee $T/Aeneas-gc.test.out | $PROGRESS
         fail_fast
     else

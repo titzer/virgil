@@ -117,6 +117,12 @@ Key primitive types are:
 
  * the `length-bitmap#N` type: a N-bit word, where the highest `1` bit set indicates the length, and the remaining low-order bits represent a bitmap of that length. If bit `N` is set, then the low `N-1` bits represent an index into an entry in an extended table that encodes larger bitmaps.
 
+### Saves and restores around safepoints
+
+`ShadowStackSpiller` places the saves and restores, both for the shadow stack and for the global register allocator.
+Two options help test it: `-verify-spills` checks the resulting code of each method with an abstract interpreter, and `-spill-stress=<int>` selects naive placements.
+The `test/spill` suite combines them.
+
 ### Organization of GC stackmap metadata
 
 When an application thread is stopped for GC, each frame on its execution stack contains an instruction pointer representing at return address.

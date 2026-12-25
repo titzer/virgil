@@ -1,9 +1,6 @@
 // Copyright 2019 Google Inc. All rights reserved.
 // See LICENSE for details of Apache 2.0 license.
 
-def EVERY_USE = false;
-def EVERY_LP = false; // only available if useShadowStack
-
 // Responsible for transforming Arch code containing livepoints (i.e. kills
 // of VRegs across potential GC points) to use a shadow stack. To do this,
 // it computes good locations for the allocation and deallocation of the stack frame,
@@ -14,6 +11,8 @@ def EVERY_LP = false; // only available if useShadowStack
 // that no VReg originally live across a livepoint is live across any livepoint after
 // transformation.
 class ShadowStackSpiller {
+	def EVERY_LP = CLOptions.SPILL_STRESS.get() == 1; // only available if useShadowStack
+	def EVERY_USE = CLOptions.SPILL_STRESS.get() == 2;
 	var codegen: SsaMachGen;
 	var blocks: SsaBlockOrder;
 	var matrix: BitMatrix;
@@ -23,10 +22,12 @@ class ShadowStackSpiller {
 	var tmpRow: BitMatrixRow;
 	var curRow: BitMatrixRow;
 	var saveRow: BitMatrixRow;
+	var blockA: SsaBlockInfo; // contains the shadow stack allocation
 	var shadowStackAllocNext: ArchInstr;
 	var lps: Vector<(SsaBlock, ArchInstr, Operand.RefMap)>;
 	var useShadowStack: bool;
 	var inShadowStack: bool;
+	var changed: bool;
 	var shadow_sp: VReg;
 	def shadowVarMap = Vector<int>.new();
 	def lastLivepoint = Vector<ArchInstr>.new();
@@ -37,12 +38,12 @@ class ShadowStackSpiller {
 		if (codegen.livepoints.length == 0) return false;  // nothing to do
 		this.codegen = codegen;
 		blocks = codegen.blocks;
-		inShadowStack = false;
 		lps = codegen.livepoints;
 		matrix = codegen.liveness;
 		saveRow = matrix.addRow();
 		allLive = matrix.addRow();
 		tmpRow = matrix.addRow();
+		curRow = matrix.addRow();
 		allLive.clear();
 
 		// Compute the union of all variables in all live points.
@@ -72,6 +73,10 @@ class ShadowStackSpiller {
 			lpPassStart = matrix.numrows;
 			reloadStart = matrix.numrows + blocks.order.length;
 			matrix.grow(matrix.numrows + blocks.order.length * 2);
+			for (more = true; more; more = changed) {
+				changed = false;
+				codegen.iterateInstructionsForward(gatherKills);
+			}
 			codegen.iterateInstructionsForward(markRestore);
 			if (!EVERY_USE) codegen.blocks.iterateBlocksBackward(pushRestoreUp);
 
@@ -80,6 +85,9 @@ class ShadowStackSpiller {
 				// Place remaining saves immediately after the shadow stack allocation.
 				saveRow.apply(insertSSVarNum, (shadowStackAllocNext, null));
 			}
+		}
+		if (codegen.context.shouldVerifySpills()) {
+			if (!SpillVerifier.new(codegen, useShadowStack).verify()) codegen.context.fail("incorrect spill code");
 		}
 		return true;
 	}
@@ -121,7 +129,7 @@ class ShadowStackSpiller {
 
 		// Compute the allocation block A, where the shadow stack pointer will be adjusted.
 		// Find the common dominator A of all blocks that contain livepoints.
-		var blockA_i = lps[0].0.info.srpo_num, blockA = blocks.order[blockA_i].info;
+		blockA = lps[0].0.info;
 		for (i < lps.length) {
 			var t = lps[i], bm = t.0.info.srpo_num, info = blocks.order[bm].info;
 			if (lastLivepoint[bm] == null) lastLivepoint[bm] = t.1;
@@ -138,19 +146,15 @@ class ShadowStackSpiller {
 		// Compute deallocation points D, which are either blocks with throws/returns or
 		// on the dominance frontier of A (i.e. not dominated by A, but the destination of
 		// an edge from A).
-		var range = (blockA.srpo_num, blockA.dom_max);
-		for (i = range.0; i < range.1; i++) {
+		for (i = blockA.srpo_num; i < blocks.order.length; i++) {
 			var b = blocks.order[i], end = b.end();
+			if (!blocks.isDominator(blockA, b.info)) continue;
 			match (end.succs.length) {
 				0 => deallocate[i] = true;
-				1 => {
-					var ti = end.succs[0].dest.info.srpo_num;
-					if (ti < range.0 || ti >= range.1) deallocate[i] = true; // target not dominated
-				}
+				1 => if (!blocks.isDominator(blockA, end.succs[0].dest.info)) deallocate[i] = true;
 				_ => {
 					if (Debug.PARANOID) for (s in end.succs) { // check for non-dominated blocks
-						var ti = s.dest.info.srpo_num;
-						if (ti < range.0 || ti >= range.1) {
+						if (!blocks.isDominator(blockA, s.dest.info)) {
 							codegen.context.fail(Strings.format2("unsplit critical edge at #%d -> #%d", b.uid, s.dest.uid));
 						}
 					}
@@ -183,68 +187,52 @@ class ShadowStackSpiller {
 		}
 		storeRow.and(allLive);
 	}
-	def iterateloop(loop: SsaLoopInfo, endinstr: ArchInstr) {
-		var cur = codegen.instrs[loop.start];
-		var block: SsaBlock;
-		while (cur != endinstr) {
-			var next = cur.next;
-			var opcode = cur.opcode();
-			if (opcode == ArchInstrs.ARCH_BLOCK) {
-				block = Operand.Label.!(cur.operands[0]).block;
-				curRow = BitMatrixRow(matrix, lpPassStart + block.info.srpo_num);
-				killsFromPred(curRow, block);
-			} else if (opcode == ArchInstrs.ARCH_SETSHADOWSTACKPTR) {
-				curRow.clear();
-			}
-			var operands = cur.operands;
-			for (j = operands.length-1; j >= 0; j--) {
-				match (operands[j]) {
-					Def(vreg, constraint) => {
-						if (vreg != null) curRow[vreg.varNum] = false;
-					}
-					Use(vreg, constraint) => {
-						if (vreg != null ) markRestoreVregLoop(block, cur, vreg);
-					}
-					Overwrite(vreg, use, constraint) => {
-						if (vreg != null) curRow[vreg.varNum] = false;
-						markRestoreVregLoop(block, cur, use);
-					}
-					RefMap(livepoint, outgoing, regMap) => if (!regMap) {
-						curRow.ori(blocks.order.length + livepoint);
-						curRow.and(allLive);
-					}
-					_ => ;
+	// Compute the variables that are killed and not yet restored at the end of each block.
+	def gatherKills(block: SsaBlock, cur: ArchInstr) {
+		var opcode = cur.opcode();
+		if (opcode == ArchInstrs.ARCH_BLOCK) {
+			codegen.instrs[block.info.srpo_num] = cur;
+			killsFromPred(curRow, block);
+		} else if (opcode == ArchInstrs.ARCH_BLOCK_END) {
+			var row = lpPassStart + block.info.srpo_num;
+			tmpRow.copyi(row);
+			tmpRow.flip();
+			tmpRow.and(curRow);
+			if (!tmpRow.isZero()) changed = true;
+			matrix.copy(row, curRow.index);
+		} else if (opcode == ArchInstrs.ARCH_SETSHADOWSTACKPTR) {
+			curRow.clear();
+		}
+		var operands = cur.operands;
+		for (j = operands.length-1; j >= 0; j--) {
+			match (operands[j]) {
+				Def(vreg, constraint) => if (vreg != null) curRow[vreg.varNum] = false;
+				Use(vreg, constraint) => if (vreg != null) curRow[vreg.varNum] = false;
+				Overwrite(vreg, use, constraint) => {
+					if (vreg != null) curRow[vreg.varNum] = false;
+					if (use != null) curRow[use.varNum] = false;
 				}
+				RefMap(livepoint, outgoing, regMap) => if (!regMap) {
+					curRow.ori(blocks.order.length + livepoint);
+					curRow.and(allLive);
+				}
+				_ => ;
 			}
-			cur = next;
 		}
 	}
 	def markRestore(block: SsaBlock, cur: ArchInstr) {
 		var opcode = cur.opcode();
 		if (opcode == ArchInstrs.ARCH_BLOCK) {
-			codegen.instrs[block.info.srpo_num] = cur;
 			killsFromPred(tmpRow, block);
-			curRow = BitMatrixRow(matrix, lpPassStart + block.info.srpo_num);
-		}
-		if (useShadowStack) {
-			if (cur == shadowStackAllocNext) inShadowStack = true;
-			else if (!inShadowStack) return;
-		}
-		if (opcode == ArchInstrs.ARCH_BLOCK_END) {
-			curRow.or(tmpRow);
-			if (blocks.loops != null) for (i < blocks.loops.length) {
-				if (block.info.srpo_num == blocks.loops[i].end-1) {
-					iterateloop(blocks.loops[i], cur);
-					break;
-				}
-			}
+			curRow.clear();
+			inShadowStack = useShadowStack && blocks.isDominator(blockA, block.info);
 		} else if (opcode == ArchInstrs.ARCH_SETSHADOWSTACKPTR) {
 			// Values still pending a restore in either row must be reloaded before the frame is freed.
-			curRow.apply(flushRestore, cur);
-			tmpRow.apply(flushRestore, cur);
-			curRow.clear();
-			tmpRow.clear();
+			curRow.or(tmpRow);
+			curRow.apply(insertRestoreVarNum, cur);
+			inShadowStack = false;
 		}
+		if (useShadowStack && !inShadowStack) return;
 		var operands = cur.operands;
 		for (j = operands.length-1; j >= 0; j--) {
 			match (operands[j]) {
@@ -277,13 +265,6 @@ class ShadowStackSpiller {
 			saveRow[vreg.varNum] = false;
 		}
 	}
-	def markRestoreVregLoop(block: SsaBlock, cur: ArchInstr, vreg: VReg) {
-		if (curRow[vreg.varNum]) {
-			if (EVERY_USE) insertRestore(vreg, cur);
-			else matrix[reloadStart + block.info.srpo_num, vreg.varNum] = true;
-			curRow[vreg.varNum] = false;
-		}
-	}
 	def markRestoreVreg(block: SsaBlock, cur: ArchInstr, vreg: VReg) {
 		if (curRow[vreg.varNum]) { // kills in this block
 			insertRestore(vreg, cur);
@@ -295,68 +276,50 @@ class ShadowStackSpiller {
 			tmpRow[vreg.varNum] = false;
 		}
 	}
-	def killsFromSucc(block: SsaBlock, succs: Array<SsaCfEdge>) -> BitMatrixRow {
-		var killRow = BitMatrixRow(matrix, lpPassStart + block.info.srpo_num);
-		killRow.clear();
-		for (i < lps.length) if (lps[i].0 == block) {
-			killRow.ori(blocks.order.length + lps[i].2.livepoint);
+	// Compute the variables that are not killed in {info} nor any block it dominates.
+	def computeKeepRow(info: SsaBlockInfo) -> BitMatrixRow {
+		var keepRow = BitMatrixRow(matrix, lpPassStart + info.srpo_num);
+		keepRow.set();
+		for (i < lps.length) if (lps[i].0 == info.block) {
+			tmpRow.copyi(blocks.order.length + lps[i].2.livepoint);
+			tmpRow.flip();
+			keepRow.and(tmpRow);
 		}
-		for (e in succs) {
-			killRow.ori(lpPassStart + e.dest.info.srpo_num);
-		}
-		killRow.and(allLive);
-		return killRow;
+		for (c = info.dom_child; c != null; c = c.dom_sibling) keepRow.andi(lpPassStart + c.srpo_num);
+		return keepRow;
 	}
 	def pushRestoreUp(info: SsaBlockInfo) {
-		var block = info.block;
-		curRow = BitMatrixRow(matrix, reloadStart + block.info.srpo_num);
-		var succs = block.succs();
-		var killRow = killsFromSucc(block, succs);
-		var child = info.dom_child;
-		if (child != null) {
-			if (child.dom_sibling == null || !killRow.isZero()) {
-				while (child != null) {
-					var next = codegen.instrs[child.srpo_num].next;
-					matrix.apply(reloadStart + child.srpo_num, insertRestoreVarNum, (next, child.block, block.hasSucc(child.block), killRow));
-					child = child.dom_sibling;
-				}
-			} else {
-				tmpRow.set();
-				// Mark reload if all successors require reload
-				for (e in succs) {
-					tmpRow.andi(reloadStart + e.dest.info.srpo_num);
-				}
+		var block = info.block, succs = block.succs(), child = info.dom_child;
+		var keepRow = computeKeepRow(info);
+		if (child == null) return;
+		curRow = BitMatrixRow(matrix, reloadStart + info.srpo_num);
+		if (child.dom_sibling != null) {
+			// Mark reload if all successors require reload
+			tmpRow.copy(keepRow);
+			for (e in succs) tmpRow.andi(reloadStart + e.dest.info.srpo_num);
+			curRow.or(tmpRow);
+			// Mark reload if some succs and dom_child that is not a successor require reload
+			tmpRow.clear();
+			for (e in succs) tmpRow.ori(reloadStart + e.dest.info.srpo_num);
+			tmpRow.and(keepRow);
+			for (c = child; c != null; c = c.dom_sibling) {
+				if (block.hasSucc(c.block)) continue;
+				tmpRow.andi(reloadStart + c.srpo_num);
 				curRow.or(tmpRow);
-				// Mark reload if some succs and dom_child that is not a successor require reload
-				tmpRow.clear();
-				for (e in succs) {
-					tmpRow.ori(reloadStart + e.dest.info.srpo_num);
-				}
-				while (child != null) {
-					if (!block.hasSucc(child.block)) {
-						tmpRow.andi(reloadStart + child.srpo_num);
-						curRow.or(tmpRow);
-						break;
-					}
-					child = child.dom_sibling;
-				}
-				child = info.dom_child;
-				while (child != null) {
-					// Reload at child if child requires reload but current block doesn't.
-					var next = codegen.instrs[child.srpo_num].next;
-					tmpRow.copy(curRow);
-					tmpRow.flip();
-					tmpRow.andi(reloadStart + child.srpo_num);
-					tmpRow.apply(insertRestoreVarNum, (next, child.block, block.hasSucc(child.block), killRow));
-					child = child.dom_sibling;
-				}
+				break;
 			}
 		}
+		for (c = child; c != null; c = c.dom_sibling) {
+			// Reload at child if child requires reload but current block doesn't.
+			tmpRow.copy(curRow);
+			tmpRow.and(keepRow);
+			tmpRow.flip();
+			tmpRow.andi(reloadStart + c.srpo_num);
+			tmpRow.apply(insertRestoreVarNum, codegen.instrs[c.srpo_num].next);
+		}
 	}
-	def insertRestoreVarNum(varNum: int, t: (ArchInstr, SsaBlock, /*isSucc*/bool, /*killRow*/BitMatrixRow)) {
-		insertRestore(codegen.vars[varNum], t.0);
-		matrix[t.1.info.srpo_num, varNum] = false;
-		if (!t.2) t.3[varNum] = false;
+	def insertRestoreVarNum(varNum: int, next: ArchInstr) {
+		insertRestore(codegen.vars[varNum], next);
 	}
 	// Insert a ShadowStack save and/or restore. The save instruction is inserted before {t.0},
 	// and the restore instruction is inserted before {t.1}.
@@ -364,11 +327,6 @@ class ShadowStackSpiller {
 		var vreg = codegen.vars[varNum], slot = shadowVarMap[varNum];
 		if (t.0 != null) codegen.insertShadowStackSave(shadow_sp, vreg, slot, t.0);
 		if (t.1 != null) codegen.insertShadowStackRestore(shadow_sp, vreg, slot, t.1);
-	}
-	// Restores the variable {varNum}, inserted before {next} to flush all still-pending
-	// restores at a shadow stack deallocation point.
-	def flushRestore(varNum: int, next: ArchInstr) {
-		insertRestore(codegen.vars[varNum], next);
 	}
 	def insertRestore(vreg: VReg, next: ArchInstr) {
 		if (!useShadowStack) codegen.insertRestore(vreg, 0, next);
