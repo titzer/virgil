@@ -4,6 +4,7 @@
 # binary and does not know the target, so the compiler under test is hosted on
 # the JVM (TEST_HOST=jar): stable compiles the bootstrap compiler to a JAR, the
 # suites run on that, and the bootstrap check recompiles it to a JAR as well.
+# Set AENEAS_TEST to "bootstrap" or "current" to test only one of the two.
 
 SOURCE="${BASH_SOURCE[0]}"
 DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
@@ -31,9 +32,9 @@ fi
 V3C_OPTS="$@" PROGRESS_ARGS=c TEST_HOST=jar TEST_TARGETS="v3i arm64-linux" "${TEST_DIR}"/all.bash || exit $?
 
 # The arm64 assembler tests need a native arm64 "as" and "objdump", so they are
-# not among the default suites. Run them on the bootstrap compiler that all.bash
-# just built and tested.
-BOOTSTRAP=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}/aeneas/bootstrap/jar/Aeneas
+# not among the default suites. Run them on a compiler that all.bash just built
+# and tested.
+TESTED=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}/aeneas/${AENEAS_TEST:-bootstrap}/jar/Aeneas
 echo --------------------------------------------------------------------------------
-echo "($BOOTSTRAP) asm/arm64"
-(cd "${TEST_DIR}/asm/arm64" && AENEAS_TEST=$BOOTSTRAP PROGRESS_ARGS=c ./test.bash) || exit $?
+echo "($TESTED) asm/arm64"
+(cd "${TEST_DIR}/asm/arm64" && AENEAS_TEST=$TESTED PROGRESS_ARGS=c ./test.bash) || exit $?
