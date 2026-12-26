@@ -35,6 +35,10 @@ AENEAS_LOC=${AENEAS_LOC:=${VIRGIL_LOC}/aeneas/src}
 V3C_HEAP_SIZE=${V3C_HEAP_SIZE:=}  # if unset, chosen per target in compile_aeneas
 TEST_GC_WASM=${TEST_GC_WASM:=1}
 
+# JVM arguments for running Aeneas from a JAR. By default the JVM never compiles
+# methods as large as the one that evaluates operators in the interpreter.
+AENEAS_JVM_TUNING=${AENEAS_JVM_TUNING:="-XX:-DontCompileHugeMethods"}
+
 # Progress arguments. By default the inline (i) mode is used, while the CI sets
 # it to character (c) mode
 PROGRESS_ARGS=${PROGRESS_ARGS:=i}
