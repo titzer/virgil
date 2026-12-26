@@ -25,19 +25,27 @@ function combinations() {
     done
 }
 
+# Tests with the same .flags are compiled together, since launching the compiler
+# can take longer than compiling a test.
 function compile_tests() {
     local target=$1
     local cflags=$2
     shift 2
-    trace_test_count $#
+    local flags
+    while IFS= read -r flags; do
+	local tests=$(awk -F '\t' -v f="$flags" '$1 == f { print $2 }' $FLAGS_LIST)
+	run_v3c "" -target=$target $CIRT_DEFAULTS $cflags $flags -output=$T -multiple $tests
+    done < <(cut -f 1 $FLAGS_LIST | sort -u) 2>&1 | tee $T/compile.out
+}
+
+# Lists the flags of each test, a tab, and the test.
+function list_flags() {
     for test in $@; do
-	trace_test_start $test
-	FLAGS=""
 	if [ -f $test.flags ]; then
-	    FLAGS=$(cat $test.flags)
+	    printf "%s\t%s\n" "$(<$test.flags)" $test
+	else
+	    printf "\t%s\n" $test
 	fi
-	run_v3c "" -target=$target $CIRT_DEFAULTS $cflags $FLAGS -output=$T $test &> $T/$(basename $test).compile.out
-	trace_test_retval $?
     done
 }
 
@@ -52,6 +60,9 @@ for target in $TEST_TARGETS; do
 	continue
     fi
     TESTS=$(ls *.v3 $target/*.v3 2>/dev/null)
+    mkdir -p $OUT/$target
+    FLAGS_LIST=$OUT/$target/flags.txt
+    list_flags $TESTS > $FLAGS_LIST
     runner=$CONFIG/run-$target
     if [ ! -x $runner ]; then
 	runner=$(ls $CONFIG/run-$target@* 2>/dev/null | head -1)
