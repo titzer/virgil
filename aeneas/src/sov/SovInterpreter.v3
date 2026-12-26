@@ -1,0 +1,310 @@
+// Forward interpreter for loop-free SovGraph. Builder adds rows in topological order.
+// Every node gets a ctl output. For a value or state node, TRUE means it fired and ⊥ means it didn't.
+// A call pauses the frame: resume() returns false with the callee in {args.pendingCall},
+// and finishCall() takes its result.
+// SovRunner makes the calls, keeping an explicit stack of frames.
+
+class SovInterpreter(prog: Program, spec: IrSpec, graph: SovGraph) {
+	def args = SovArguments.new(prog, spec);
+	var params: Array<Val>;
+	var ctls: Array<SovCtlVal>;
+	var vals: Array<Val>;
+	var trap: Exception;
+
+	// program counter: index in {graph.nodes} of the next node, or of the apply waiting on a call
+	var pc: int;
+
+	// {params[i]} is the value of SovParam i (0 is the receiver).
+	def start(params: Array<Val>) {
+		var numNodes = graph.nodes.length;
+		this.params = params;
+		ctls = Array.new(numNodes);
+		vals = Array.new(numNodes);
+		trap = null;
+		pc = 0;
+	}
+
+	// Runs nodes until the end (returns true) or until an apply makes a call (returns false).
+	def resume() -> bool {
+		var nodes = graph.nodes;
+		while (pc < nodes.length) {
+			var node = nodes[pc];
+			if (node != null) {
+				eval(node);
+				if (args.pendingCall != null) return false;
+			}
+			pc++;
+		}
+		return true;
+	}
+
+	// Completes the apply that made the pending call with the callee's result.
+	def finishCall(result: Result) {
+		setResult(graph.nodes[pc], result);
+		pc++;
+	}
+
+	// Finish's ctl and the return values.
+	def results() -> (SovCtlVal, Array<Val>) {
+		var finish = graph.finish;
+		var firstValIndex = 1 + SovStateComponent.count;
+		var retVals = Array<Val>.new(finish.inputs.length - firstValIndex);
+		for (i < retVals.length) {
+			retVals[i] = valOf(finish, firstValIndex + i);
+		}
+
+		return (ctlOf(finish, 0), retVals);
+	}
+
+	def eval(node: SovNode) {
+		var ctl = SovCtlVal.TRUE, val: Val;
+		match (node) {
+			x: SovCtlConst => ctl = x.v;
+			x: SovStart => ;
+			x: SovParam => val = params[x.index];
+			x: SovConst => val = x.val;
+			x: SovToCtl => {
+				if (!fired(node, 0)) ctl = SovCtlVal.BOTTOM;
+				else ctl = if(Bool.unbox(valOf(node, 0)), SovCtlVal.TRUE, SovCtlVal.FALSE);
+			}
+			x: SovNot => {
+				match (ctlOf(node, 0)) {
+					TRUE => ctl = SovCtlVal.FALSE;
+					FALSE => ctl = SovCtlVal.TRUE;
+					BOTTOM => ctl = SovCtlVal.BOTTOM;
+				}
+			}
+			x: SovIsVal => {
+				if (!fired(node, 0) || !fired(node, 1)) ctl = SovCtlVal.BOTTOM;
+				else ctl = if(Values.equal(valOf(node, 0), valOf(node, 1)), SovCtlVal.TRUE, SovCtlVal.FALSE);
+			}
+			x: SovSelect => {
+				match (ctlOf(node, 0)) {
+					TRUE => { ctl = ctlOf(node, 1); val = valOf(node, 1); }
+					FALSE => { ctl = ctlOf(node, 2); val = valOf(node, 2); }
+					BOTTOM => ctl = SovCtlVal.BOTTOM;
+				}
+			}
+			x: SovApply => {
+				for (i < node.inputs.length) if (!fired(node, i)) ctl = SovCtlVal.BOTTOM;
+				if (ctl == SovCtlVal.TRUE) {
+					var result = apply(x);
+					// a call leaves the result to finishCall()
+					if (args.pendingCall == null) setResult(node, result);
+					return;
+				}
+			}
+			x: SovFinish => ctl = ctlOf(node, 0);
+			_ => ;
+		}
+		ctls[node.id] = ctl;
+		vals[node.id] = val;
+	}
+
+	def setResult(node: SovNode, result: Result) {
+		var ctl = SovCtlVal.TRUE, val: Val;
+		match (result) {
+			y: Exception => {
+				ctl = SovCtlVal.BOTTOM;
+				if (trap == null) trap = y;
+			}
+			y: Val => val = y;
+			null => ;
+		}
+		ctls[node.id] = ctl;
+		vals[node.id] = val;
+	}
+
+	def apply(node: SovApply) -> Result {
+		args.source = node.source;
+		var firstValIndex = 1;
+		for (s in node.effects) firstValIndex++;
+		var nargs = node.inputs.length - firstValIndex;
+		args.nargs = nargs;
+		args.growVals(nargs);
+
+		for (i < nargs) args.vals[i] = valOf(node, firstValIndex + i);
+
+		return Eval.doOp(node.op, args);
+	}
+
+	def ctlOf(node: SovNode, i: int) -> SovCtlVal {
+		return ctls[node.inputs[i].dest.id];
+	}
+	def valOf(node: SovNode, i: int) -> Val {
+		return vals[node.inputs[i].dest.id];
+	}
+	def fired(node: SovNode, i: int) -> bool {
+		return ctlOf(node, i) == SovCtlVal.TRUE;
+	}
+}
+
+// What Eval.doOp needs to evaluate one operator in {spec}.
+// Calls aren't made here: they're left in {pendingCall} and {pendingArgs} for the frame's driver.
+class SovArguments(prog: Program, spec: IrSpec) extends Arguments {
+	var nargs: int;
+	var source: Source;			// of the op being evaluated
+	var stackTrace: () -> List<Source>;	// the whole trace, innermost first; if null, just {source}
+	var pendingCall: Closure;
+	var pendingArgs: Array<Val>;
+
+	def numArgs() -> int { return nargs; }
+	def inst(vtype: Type) -> Type {
+		if (vtype.open()) vtype = spec.instantiateType(vtype);
+		return vtype;
+	}
+	def getProgram() -> Program { return prog; }
+	def tailCall(callee: IrSpec, recvr: Val, startArg: int, endArg: int) -> Result {
+		if (callee == null) return throw(V3Exception.NullCheck, "null function");
+		var callArgs = Array<Val>.new(endArg - startArg);
+		for (i < callArgs.length) callArgs[i] = vals[startArg + i];
+		pendingCall = Closure.new(recvr, callee);
+		pendingArgs = callArgs;
+		return null;
+	}
+	def throw(ex: string, msg: string) -> Exception {
+		return Exception.new(ex, msg, if(stackTrace != null, stackTrace(), List.new(source, null)));
+	}
+}
+
+// Runs methods like SsaInterpreter.invoke, but as SoV graphs, so -test executes through SoV.
+// Methods the builder rejects (loops, throw) run in the SSA interpreter instead.
+class SovRunner(compiler: Compiler, prog: Program, genSsa: (IrSpec, int) -> SsaGraph) {
+	def ssa = SsaInterpreter.new(prog, genSsa);
+	// null value = the builder rejected this method
+	def graphs = HashMap<IrMethod, SovGraph>.new(IrMethod.uid, IrMethod.==);
+	// number of params, not counting the receiver
+	def arity = HashMap<IrMethod, int>.new(IrMethod.uid, IrMethod.==);
+	// the SoV frames running now, outermost first
+	def frames = Vector<SovInterpreter>.new();
+	// returned by start() when it pushed a frame instead of producing a result
+	def PUSHED = Exception.new("SovRunner.PUSHED", null, null);
+	var depth: int;
+
+	def invoke(del: Closure, args: Array<Val>) -> Result {
+		depth++;
+		var result = invoke0(del, args);
+		if (--depth == 0) SovStats.print();
+		return result;
+	}
+
+	// Runs the call and everything it calls with an explicit stack of frames, not host recursion.
+	def invoke0(del: Closure, args: Array<Val>) -> Result {
+		var base = frames.length;
+		var result = start(del, args);
+		while (true) {
+			if (result != PUSHED) {
+				// a call finished: done, or hand the result to the caller's waiting apply
+				if (frames.length == base) return result;
+				frames[frames.length - 1].finishCall(result);
+			}
+			var top = frames[frames.length - 1];
+			if (top.resume()) {
+				frames.resize(frames.length - 1);
+				result = finish(top);
+			} else {
+				var callee = top.args.pendingCall, callArgs = top.args.pendingArgs;
+				top.args.pendingCall = null;
+				result = start(callee, callArgs);
+			}
+		}
+		return null;
+	}
+
+	// Pushes a frame for {del} if it has a SoV graph, else runs it in the SSA interpreter.
+	def start(del: Closure, args: Array<Val>) -> Result {
+		var spec = del.memberRef, graph = graphFor(spec);
+		if (graph == null) {
+			SovStats.ssaCalls++;
+			var result = ssa.invoke(del, args);
+			if (!Exception.?(result)) return result;
+			// the SSA interpreter only knows its own frames; add the SoV callers after them
+			var ex = Exception.!(result), trace = stackTrace();
+			for (ssaTrace = Lists.reverse(ex.trace); ssaTrace != null; ssaTrace = ssaTrace.tail) trace = List.new(ssaTrace.head, trace);
+			return Exception.new(ex.error, ex.msg, trace);
+		}
+		SovStats.sovCalls++;
+		var adjusted = adjust(arity[spec.asMethod()], args);
+		var params = Array<Val>.new(adjusted.length + 1);
+		params[0] = del.val;
+		for (i < adjusted.length) params[i + 1] = adjusted[i];
+		var sov = SovInterpreter.new(prog, spec, graph);
+		sov.args.stackTrace = stackTrace;
+		sov.start(params);
+		frames.put(sov);
+		return PUSHED;
+	}
+
+	// The result of a frame that ran to the end.
+	def finish(sov: SovInterpreter) -> Result {
+		var result = sov.results();
+		if (result.0 != SovCtlVal.TRUE) {
+			if (sov.trap != null) return sov.trap;
+			return Exception.new(V3Exception.InternalError, "SoV finish not reached, but nothing trapped", null);
+		}
+		var rets = result.1;
+		if (rets.length == 0) return null;
+		if (rets.length == 1) return rets[0];
+		return BoxVal.new(rets);
+	}
+
+	// The current op of each running SoV frame, innermost first, as SsaInterpreter.getStackTrace builds it.
+	def stackTrace() -> List<Source> {
+		var trace: List<Source>;
+		for (i < frames.length) trace = List.new(frames[i].args.source, trace);
+		return trace;
+	}
+
+	def graphFor(spec: IrSpec) -> SovGraph {
+		var method = spec.asMethod();
+		if (graphs.has(method)) return graphs[method];
+		var ssaGraph = genSsa(spec, 0);
+		var context = SsaContext.new(compiler, prog).enterSpec(spec);
+		var graph = SovBuilder.new(context, ssaGraph).build();
+		graphs[method] = graph;
+		arity[method] = ssaGraph.params.length - 1;
+		if (graph == null) SovStats.ssaMethods++;
+		else SovStats.sovMethods++;
+		return graph;
+	}
+
+	// Fit {args} to {numParams} params the way SsaInterpreter.setArgs does: e.g. a generic method with T = void
+	// gets no args, and one with T = (int, int) gets two that collapse into one tuple param.
+	// Initializers are invoked with null args.
+	def adjust(numParams: int, args: Array<Val>) -> Array<Val> {
+		var count = if(args == null, 0, args.length);
+		if (count == numParams) return if(args == null, Array<Val>.new(0), args);
+		var result = Array<Val>.new(numParams);
+		if (numParams == 0) return result;
+		if (count == 0) {
+			for (i < numParams) result[i] = Values.BOTTOM;
+			return result;
+		}
+		if (numParams == 1) {
+			result[0] = BoxVal.new(Arrays.dup(args));
+			return result;
+		}
+		var last = count - 1;
+		for (i < last) result[i] = args[i];
+		match (args[last]) {
+			x: BoxVal => for (j = last; j < numParams; j++) result[j] = x.values[j - last];
+			_ => for (j = last; j < numParams; j++) result[j] = Values.BOTTOM;
+		}
+		return result;
+	}
+}
+
+// Totals across the whole run, printed under -sov-verbose after each top-level call, so the last line is the suite total.
+// A call that falls back to SSA runs its callees in SSA too, and those aren't counted.
+component SovStats {
+	var sovCalls: int;
+	var ssaCalls: int;
+	var sovMethods: int;
+	var ssaMethods: int;
+
+	def print() {
+		if (!CLOptions.SOV_VERBOSE.get()) return;
+		Terminal.put2("sov stats: calls %d SoV / %d SSA", sovCalls, ssaCalls);
+		Terminal.put2(", methods %d SoV / %d SSA\n", sovMethods, ssaMethods);
+	}
+}
