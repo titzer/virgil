@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Builds and tests the arm64-linux target on a native arm64 linux host, such as
 # GitHub's ubuntu-24.04-arm runners. The stable compiler has no arm64-linux
-# binary and does not know the target, so the compiler under test is hosted on
-# the JVM (TEST_HOST=jar): stable compiles the bootstrap compiler to a JAR, the
-# suites run on that, and the bootstrap check recompiles it to a JAR as well.
+# binary and does not know the target, so by default the compiler under test is
+# hosted on the JVM (TEST_HOST=jar): stable compiles the bootstrap compiler to a
+# JAR, the suites run on that, and the bootstrap check recompiles it to a JAR as
+# well. With TEST_HOST=arm64-linux, a JAR compiled by stable takes the place of
+# the stable compiler, and the compilers under test are native binaries.
+# Set AENEAS_TEST to "bootstrap" or "current" to test only one of the two.
 
 SOURCE="${BASH_SOURCE[0]}"
 DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
@@ -28,12 +31,21 @@ fi
 
 "${TEST_DIR}"/configure
 
-V3C_OPTS="$@" PROGRESS_ARGS=c TEST_HOST=jar TEST_TARGETS="v3i arm64-linux" "${TEST_DIR}"/all.bash || exit $?
+export TEST_HOST=${TEST_HOST:=jar}
+if [ "$TEST_HOST" != jar ]; then
+    JAR=/tmp/$USER/virgil-arm64/jar
+    mkdir -p $JAR
+    echo "Compiling (stable -> $JAR/Aeneas)..."
+    (cd "$VIRGIL_LOC" && V3C=bin/stable/jar/Aeneas bin/v3c-jar -output=$JAR aeneas/src/*/*.v3 $(cat aeneas/DEPS)) || exit $?
+    export V3C_STABLE=$JAR/Aeneas
+fi
+
+V3C_OPTS="$@" PROGRESS_ARGS=c TEST_TARGETS="v3i arm64-linux" "${TEST_DIR}"/all.bash || exit $?
 
 # The arm64 assembler tests need a native arm64 "as" and "objdump", so they are
-# not among the default suites. Run them on the bootstrap compiler that all.bash
-# just built and tested.
-BOOTSTRAP=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}/aeneas/bootstrap/jar/Aeneas
+# not among the default suites. Run them on a compiler that all.bash just built
+# and tested.
+TESTED=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}/aeneas/${AENEAS_TEST:-bootstrap}/$TEST_HOST/Aeneas
 echo --------------------------------------------------------------------------------
-echo "($BOOTSTRAP) asm/arm64"
-(cd "${TEST_DIR}/asm/arm64" && AENEAS_TEST=$BOOTSTRAP PROGRESS_ARGS=c ./test.bash) || exit $?
+echo "($TESTED) asm/arm64"
+(cd "${TEST_DIR}/asm/arm64" && AENEAS_TEST=$TESTED PROGRESS_ARGS=c ./test.bash) || exit $?
