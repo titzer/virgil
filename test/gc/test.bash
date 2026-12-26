@@ -130,6 +130,8 @@ function get_target_tests() {
         TESTS=$(ls $ALL_TESTS | grep -E -v $TAGGED_REF32_PATTERN)
     elif [ "$target" = arm64-linux ]; then
         TESTS=$(ls $ALL_TESTS | grep -E -v $TAGGED_REF32_PATTERN)
+    elif [ "$target" = arm64-darwin ]; then
+        TESTS=$(ls $ALL_TESTS | grep -E -v $TAGGED_REF32_PATTERN)
     else
         TESTS=$ALL_TESTS
     fi

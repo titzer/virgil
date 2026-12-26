@@ -81,6 +81,11 @@ for target in $TEST_TARGETS; do
 	    ;;
 	"48")
 	    ADDRS="$ADDRS_32 $ADDRS_48"
+	    if [ "$target" = arm64-darwin ]; then
+		# macOS on Apple Silicon reserves [0x180000000, 0x300000000) for the dyld shared
+		# region and [0x1000000000, 0x7000000000) for the GPU; images cannot be placed there.
+		ADDRS="$ADDRS_32 0x100000000 0x300000000 0x333330000 0x8800088000 0x555500000000"
+	    fi
 	    TESTS="$ADDR_TEST_LIST"
 	    ;;
 	*)
@@ -112,6 +117,10 @@ for target in $TEST_TARGETS; do
 	"48")
 	    HEAPS="$HEAP_SIZES_48"
 	    ADDRS="$HEAP_ADDRS_48"
+	    if [ "$target" = arm64-darwin ]; then
+		# start above the reserved ranges, so that even the largest heap fits below the next one
+		ADDRS="0x300000000 0x7000000000"
+	    fi
 	    TESTS="$HEAP_TEST_LIST"
 	    ;;
 	*)
