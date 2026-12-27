@@ -20,7 +20,8 @@ NORM='[0;00m'
 
 # Set up the test output directory.
 SUITE=$1
-export VIRGIL_TEST_OUT=/tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}
+TMP_DIR=${TMPDIR:-/tmp}
+export VIRGIL_TEST_OUT=${TMP_DIR%/}/$USER/virgil-test${CI_DIR:+/$CI_DIR}
 OUT=$VIRGIL_TEST_OUT/$SUITE
 mkdir -p $OUT
 
@@ -452,6 +453,8 @@ function compile_aeneas() {
     if [ -z "$HEAP_SIZE" ]; then
 	case "$target" in
 	    x86-linux|x86-darwin) HEAP_SIZE="-heap-size=800m" ;;
+	    # the heap is part of the image, which must stay below the arm64 dyld shared region
+	    arm64-darwin) HEAP_SIZE="-heap-size=1000m" ;;
 	    *) HEAP_SIZE="-heap-size=2000m" ;;
 	esac
     fi
@@ -488,7 +491,7 @@ function get_io_targets() {
 
 function is_gc_target() {
     case $target in
-	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|riscv64-linux)
+	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|arm64-darwin|riscv64-linux)
 	    return 0
 	    ;;
 	wasm|wasm-wave|wasm-wasi1)
@@ -503,7 +506,7 @@ function get_vm_addr_width() {
 	x86-darwin|x86-linux|wasm)
 	    echo 32
 	    ;;
-	x86-64-darwin|x86-64-linux|arm64-linux|riscv64-linux)
+	x86-64-darwin|x86-64-linux|arm64-linux|arm64-darwin|riscv64-linux)
 	    echo 48
 	    ;;
     esac
@@ -514,7 +517,7 @@ function get_addr_width() {
 	x86-darwin|x86-linux|wasm)
 	    echo 32
 	    ;;
-	x86-64-darwin|x86-64-linux|arm64-linux|riscv64-linux)
+	x86-64-darwin|x86-64-linux|arm64-linux|arm64-darwin|riscv64-linux)
 	    echo 64
 	    ;;
     esac
@@ -525,7 +528,7 @@ function get_rt_files() {
     N="$RT_LOC/native/"
 
     case $target in
-	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|riscv64-linux)
+	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|arm64-darwin|riscv64-linux)
 	    echo $RT_LOC/$target/*.v3 $N/*.v3
 	    ;;
 	wasm)
@@ -539,7 +542,7 @@ function get_gc_files() {
     GC_SOURCES="${GC_LOC}/*.v3"
 
     case $target in
-	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|riscv64-linux|wasm)
+	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|arm64-darwin|riscv64-linux|wasm)
 	    echo $GC_SOURCES
 	    ;;
     esac

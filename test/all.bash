@@ -117,7 +117,8 @@ function run_test_dirs() {
 # Init test framework
 #######################################################################
 # Clean up results of any previous tests
-rm -rf /tmp/$USER/virgil-test${CI_DIR:+/$CI_DIR}
+TMP_DIR=${TMPDIR:-/tmp}
+rm -rf ${TMP_DIR%/}/$USER/virgil-test${CI_DIR:+/$CI_DIR}
 # CI_DIR allows multiple CI tests to run concurrently
 
 . $DIR/common.bash all
@@ -194,7 +195,8 @@ if [ "$TEST_CURRENT" != 0 ]; then
     else
 	# Didn't compile or test the bootstrap compiler yet.
 	# Compile the bootstrap compiler with stable, and then recompile with bootstrap.
-	V3C_OPTS="$STABLE_V3C_OPTS" compile_aeneas $V3C_STABLE $VIRGIL_TEST_OUT/aeneas/bootstrap $TEST_HOST
+	HOST_V3C=$V3C_STABLE
+	V3C_OPTS="$STABLE_V3C_OPTS" compile_aeneas $HOST_V3C $VIRGIL_TEST_OUT/aeneas/bootstrap $TEST_HOST
 	fail_fast
 	BOOTSTRAP_V3C=$VIRGIL_TEST_OUT/aeneas/bootstrap/$TEST_HOST/Aeneas
 	V3C_OPTS="$V3C_OPTS $BOOTSTRAP_V3C_OPTS" compile_aeneas $BOOTSTRAP_V3C $VIRGIL_TEST_OUT/aeneas/current $TEST_HOST

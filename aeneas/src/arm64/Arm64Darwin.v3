@@ -1,0 +1,363 @@
+// Copyright 2026 Virgil Authors. All rights reserved.
+// See LICENSE for details of Apache 2.0 license.
+
+// Proof-of-concept arm64-darwin target. Generates an unsigned Mach-O executable.
+// Apple Silicon refuses to run unsigned arm64 binaries, so the output must be
+// ad-hoc signed (codesign -s -) before it can be executed.
+
+component Arm64DarwinTargets {
+	new() {
+		if (Version.UNSTABLE) {
+			Aeneas.registerTarget(Arm64DarwinTarget.new("arm64-darwin-test", true));
+			Aeneas.registerTarget(Arm64DarwinTarget.new("arm64-darwin", false));
+		}
+	}
+}
+
+// 16KB pages are required on Apple Silicon.
+def ARM64_DARWIN_SPACE = AddressSpace.new("mem", false, 64, 8,
+	Alignment.new(16384), Alignment.new(8));
+
+def Regs: Arm64Regs;
+
+// Darwin target for arm64. Generates a Mach-O binary directly.
+class Arm64DarwinTarget extends DarwinTarget {
+	def test: bool;
+	def MINIMUM_VADDR_START = 0x1_0000_0000L; // __PAGEZERO covers the low 4GB
+	// Address ranges that macOS on Apple Silicon reserves in every process, so an image
+	// cannot be placed there (found by probing which start addresses load).
+	def RESERVED_RANGES: Array<(long, long, string)> = [
+		(0x1_8000_0000L, 0x3_0000_0000L, "dyld shared region"),
+		(0x10_0000_0000L, 0x70_0000_0000L, "GPU carveout")
+	];
+
+	new(name: string, test) super(name, ARM64_DARWIN_SPACE, IntNormalizers.I64LE, Arm64Common.LOWERING,
+		Arm64DarwinBackend.new(_, _, _, _, _, test), null, MachO.CPU_TYPE_ARM64, MachO.CPU_SUBTYPE_ARM64_ALL) { }
+
+	def emit(compiler: Compiler, prog: Program) {
+		var rt = getRuntime(prog), mach = rt.mach;
+		mach.build(compiler, this.machLoweringConfig);
+
+		var header = MachO_Header.new(is64);
+		var pageAlign = mach.code.pageAlign;
+		header.cputype = this.cputype;
+		header.cpusubtype = this.cpusubtype;
+		header.filetype = MachO.MH_EXECUTE;
+		// dyld-started arm64 executables are position independent (MH_PIE) and linked for dyld
+		header.flags = 0x00200005; // MH_PIE | MH_DYLDLINK | MH_NOUNDEFS
+
+		var startAddr = long.!(CLOptions.VM_START_ADDR.get());
+		if (startAddr < MINIMUM_VADDR_START) startAddr = MINIMUM_VADDR_START;
+		// __PAGEZERO covers the low 4GB only. Extending it up to a higher start address would
+		// overlap the dyld shared region (at 0x180000000), leaving dyld unable to map libSystem.
+		var pz = newSegmentLoad(header, "__PAGEZERO", 0);
+		pz.vmsize = MINIMUM_VADDR_START;
+		// code (text) segment starts at startAddr, at or after the end of __PAGEZERO
+		var cs = newSegmentLoad(header, "__TEXT", MachO.VM_PROT_RX);
+		// data segment immediately follows code segment
+		var ds = newSegmentLoad(header, "__DATA", MachO.VM_PROT_RW);
+		// LC_UNIXTHREAD: initial arm64 thread state (pc = absolute entry address)
+		// LC_MAIN: dyld starts the program at the entry point, as for any normal executable
+		var ts = MachO_MainCmd.new();
+		header.addCmd(ts);
+		header.addCmd(MachO_DylinkerCmd.new());
+		header.addCmd(MachO_DylibCmd.new());
+		header.addCmd(MachO_UuidCmd.new());
+		header.addCmd(MachO_BuildVersionCmd.new());
+		// ex segment for trapping explicit checks
+		var ex = if(rt.src != null, newSegmentLoad(header, "__EX", 0));
+		// rtexe segment for runtime code
+		var runtimeCodeSize = int.!(CLOptions.RUNTIME_CODE_SIZE.get());
+		var rtexe = if(runtimeCodeSize > 0, newSegmentLoad(header, "__RT_TEXT", MachO.VM_PROT_RWX));
+		// stack segment: declared here so it's included in header.totalsize, placed after __DATA
+		var stackSize = long.!(pageAlign.alignUp_u64(CLOptions.STACK_SIZE.get()));
+		var ss = if(stackSize > 0, newSegmentLoad(header, "__STACK", MachO.VM_PROT_RW));
+		// __LINKEDIT holds the code signature, which the kernel requires on arm64
+		var le = newSegmentLoad(header, "__LINKEDIT", MachO.VM_PROT_READ);
+		var nsegs = 4 + (if(ex != null, 1, 0)) + (if(rtexe != null, 1, 0)) + (if(ss != null, 1, 0));
+		var fix = MachO_ChainedFixupsCmd.new();
+		header.addCmd(fix);
+		var sig = MachO_CodeSignCmd.new();
+		header.addCmd(sig);
+
+		// create the buffer
+		var w = MachDataWriter.new(mach.code.pageAlign, startAddr, 300 + mach.numMethods * 50);
+		// write mach-o header placeholder (will be patched at end)
+		w.skipN(header.totalsize);
+		// generate code and runtime tables into buffer
+		var backend = Arm64DarwinBackend.new(compiler, prog, mach, w, null, test);
+		cs.vmaddr = w.endPageAddr();
+		var entryAddr = w.addr_end();
+		ts.entryoff = entryAddr - cs.vmaddr;
+		rt.recordCodeStart(entryAddr);
+		backend.genAllCode();
+		var size = w.end();
+		if (size < pageAlign.size) w.skipN(pageAlign.size - size); // MacOS requires >= one page
+		rt.recordCodeEnd(w.addr_end());
+		mach.reserveRuntimeCode(w);
+		cs.filesize = w.end();
+		cs.vmsize = pageAlign.alignUp_i32(cs.filesize);
+		cs.fileoff = 0;
+		// generate the unmapped "ex" region for trapping explicit checks
+		if (ex != null) {
+			w.skipPage();
+			var exStart = w.endPageAddr();
+			var exSize = pageAlign.alignUp_i32(rt.src.layoutExRegion(exStart));
+			w.skipAddr(exSize);
+			ex.vmaddr = exStart;
+			ex.vmsize = exSize;
+			ex.filesize = 0;
+			ex.fileoff = 0;
+		}
+		// generate the runtime code region, if any
+		if (rtexe != null) {
+			w.skipPage();
+			var exStart = w.endPageAddr();
+			var exSize = pageAlign.alignUp_i32(runtimeCodeSize);
+			w.skipAddr(exSize);
+			rtexe.vmaddr = exStart;
+			rtexe.vmsize = exSize;
+			rtexe.filesize = 0;
+			rtexe.fileoff = 0;
+			rt.recordRuntimeCode(exStart, exSize);
+		}
+		// generate data into buffer, starting at a page-aligned file offset
+		w.skipPage();
+		w.atEnd();
+		var padTo = pageAlign.alignUp_i32(w.end());
+		if (padTo > w.end()) w.skipN(padTo - w.end());
+		// compute starting location of data
+		w.align(mach.data.addressSize);
+		ds.vmaddr = w.endPageAddr();
+		ds.fileoff = w.end();
+		// Metadata and runtime tables hold absolute addresses, which dyld can only rebase
+		// in a writable segment, so they are laid out in __DATA rather than __TEXT.
+		mach.layoutMeta(w);
+		mach.layoutRuntime(w);
+		mach.layoutData(w);
+		rt.addHeapPointers(w);
+		ds.filesize = w.end() - ds.fileoff;
+		ds.vmsize = pageAlign.alignUp_i64(long.!(ds.filesize) + rt.heapSize + rt.shadowStackSize);
+		if (ss != null) {
+			var stackStart = ds.vmaddr + ds.vmsize + long.!(pageAlign.size);
+			ss.vmaddr = stackStart;
+			ss.vmsize = stackSize;
+			ss.filesize = 0;
+			ss.fileoff = 0;
+			rt.recordStackStart(stackStart);
+			rt.recordStackEnd(stackStart + stackSize);
+		}
+		// The signature goes at a page boundary after all the data. Its layout is fixed
+		// now; the blob itself is computed from the final bytes once the header is encoded.
+		// __LINKEDIT (page aligned) holds the chained-fixup data, then the signature.
+		var fixOff = pageAlign.alignUp_i32(w.end());
+		// segments that can hold absolute pointers: __TEXT (code pool) and __DATA
+		var segs = Array<MachO_SegmentLoad>.new(nsegs);
+		segs[1] = cs;
+		segs[2] = ds;
+		var pages = Array<int>.new(nsegs);
+		for (i < nsegs) if (segs[i] != null) pages[i] = int.!(segs[i].vmsize / long.!(pageAlign.size));
+		var fixLen = MachODyldFixups.size(pages);
+		var sigOff = (fixOff + fixLen + 15) / 16 * 16;
+		var sigLen = CodeSign.blobSize(sigOff, prog.name());
+		fix.dataoff = fixOff;
+		fix.datasize = fixLen;
+		sig.dataoff = sigOff;
+		sig.datasize = sigLen;
+		var linkStart = if(ss != null, ss.vmaddr + ss.vmsize, ds.vmaddr + ds.vmsize);
+		var linkLen = sigOff + sigLen - fixOff;
+		le.vmaddr = linkStart + long.!(pageAlign.size);
+		le.vmsize = pageAlign.alignUp_i64(long.!(linkLen));
+		le.fileoff = fixOff;
+		le.filesize = linkLen;
+		// The kernel refuses to map an image over ranges it reserves; such a binary would be
+		// killed or fail in dyld at startup, so report it now instead.
+		var imageEnd = le.vmaddr + le.vmsize;
+		for (r in RESERVED_RANGES) {
+			if (cs.vmaddr < r.1 && imageEnd > r.0) {
+				var msg = TerminalBuffer.new()
+					.puts("image [0x").putx(cs.vmaddr).puts(", 0x").putx(imageEnd)
+					.puts(") overlaps the range [0x").putx(r.0).puts(", 0x").putx(r.1)
+					.puts(") reserved for the ").puts(r.2)
+					.puts("; choose a different -vm-start-addr or a smaller -heap-size")
+					.toString();
+				return prog.ERROR.addError(null, null, "InvalidImageAddress", msg);
+			}
+		}
+		// patch all addresses in the binary
+		w.patch(mach);
+		// encode header at position 0 now that all addresses and offsets are known
+		header.encode(w.at(0));
+		header.encodeCmds(w);
+		// write the fixup data and the signature, each at its page or 16-byte offset
+		w.atEnd();
+		if (w.end() < fixOff) w.skipN(fixOff - w.end());
+		// Rebase only pointers stored in __DATA: __TEXT is read-only and cannot be fixed up by dyld.
+		for (k < mach.absSlots.length) {
+			var s = mach.absSlots.get(k);
+			if (s.0 >= ds.vmaddr) w.absSlots.put(s);
+		}
+		for (k < w.absSlots.length) {
+			if (w.absSlots.get(k).0 % 8 != 0) mach.fail("arm64-darwin: unaligned absolute pointer");
+		}
+		MachODyldFixups.write(w, cs.vmaddr, segs, MachODyldFixups.sorted(w.absSlots));
+		if (w.end() < sigOff) w.skipN(sigOff - w.end());
+		w.putr(CodeSign.build(w.alias(), sigOff, prog.name(), cs.filesize));
+		// open the output file
+		var file = compiler.getOutputFileName(prog.name(), null);
+		var fd = System.fileOpen(file, false);
+		if (fd < 0) return prog.ERROR.OutputError(file);
+		// write the entire file from the buffer array
+		System.write(fd, w.alias());
+		System.fileClose(fd);
+		// make the file executable (it is not signed; see the header comment)
+		compiler.makeExecutable(file);
+	}
+}
+
+// Darwin-specific arm64 backend: Darwin system call numbers and the svc #0x80 trap.
+class Arm64DarwinBackend extends Arm64Backend {
+	// Darwin passes the system call number in X16 and arguments in X0-X5.
+	def SYSNUM = Arm64Regs.R16;
+	def PARAM0 = Arm64Regs.R0;
+	def PARAM1 = Arm64Regs.R1;
+	def PARAM2 = Arm64Regs.R2;
+	def PARAM3 = Arm64Regs.R3;
+	def PARAM4 = Arm64Regs.R4;
+	def PARAM5 = Arm64Regs.R5;
+	def SYS_exit: u16 = 1;
+	def SYS_write: u16 = 4;
+	def SYS_sigaction: u16 = 46;
+	def SYS_sigreturn: u16 = 184;
+	def SA_SIGINFO: i16 = 0x40;
+
+	// Store argc from X0 at [SP] before anything can clobber X0. genTestInputs reads argc
+	// from [SP] (as on Linux), so the slot must hold it when the test inputs are loaded.
+	def genMainInit(frame: MachFrame) {
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 16, 0);
+		asm.strd_r_r_i9(Arm64Regs.R0, Regs.SP, 0);
+		if (mach.runtime.ri_init >= 0) return genRiInit();
+		if (test) return genSigInstalls();
+	}
+
+	// dyld enters LC_MAIN like main(argc, argv, envp, apple): argc is in X0 and argv in X1,
+	// and SP does not point at argc as it does on the Linux process stack. Save both before
+	// the parameter registers are overwritten.
+	def riInitArgs(thisReg: Arm64Gpr, argcReg: Arm64Gpr, argvReg: Arm64Gpr, envpReg: Arm64Gpr) {
+		asm.movq_r_r(Arm64Regs.R9, Arm64Regs.R0);
+		asm.movq_r_r(Arm64Regs.R10, Arm64Regs.R1);
+		asm.movq_r_u16(thisReg, 0); // "this" = null
+		asm.movq_r_r(argcReg, Arm64Regs.R9);
+		asm.movq_r_r(argvReg, Arm64Regs.R10);
+		asm.movq_r_u16(envpReg, 0);
+	}
+
+	new(compiler: Compiler, prog: Program, mach: MachProgram, w: MachDataWriter, dwarf: Dwarf,
+		test: bool) super(compiler, prog, mach, w, dwarf, test) {
+		// the image is position independent, so addresses are formed PC-relatively
+		codegen.pcRelativeAddresses = true;
+		codegen.darwinSyscalls = true;
+		codegen.kernelParamRegs = Arm64Common.DARWIN_KERNEL_PARAM_REGS;
+		codegen.kernelRetRegs = Arm64Common.DARWIN_KERNEL_RETURN_REGS;
+	}
+
+	// x18 is reserved on Darwin; use a register taken out of allocation instead.
+	def floatConstGpr() -> byte {
+		return Arm64RegSet.DARWIN_FLOAT_CONST_GPR;
+	}
+	def asm_exit_r(r: Arm64Gpr) {
+		if (r != PARAM0) asm.movq_r_r(PARAM0, r);
+		asm.movd_r_u16(SYSNUM, SYS_exit);
+		asm.svc80();
+	}
+	def asm_exit_code(code: int) {
+		asm.movd_r_u16(PARAM0, u16.view(code));
+		asm.movd_r_u16(SYSNUM, SYS_exit);
+		asm.svc80();
+	}
+	def genTestOutput(main: IrMethod, frame: MachFrame) {
+		// output the return register as a 4-byte integer to stdout
+		var gpr = loc_gpr(frame, frame.conv.callerRet(0));
+		// SP starts at the very top of the stack segment, so reserve the slot below it first
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 16, 0);
+		asm.strd_r_r_i9(gpr, Regs.SP, 0);
+		asm.movd_r_u16(PARAM0, 1);			// stdout
+		asm.addq_r_r_u12_u1(PARAM1, Regs.SP, 0, 0);	// integer is on stack
+		asm.movd_r_u16(PARAM2, 4);			// size to write
+		asm.movd_r_u16(SYSNUM, SYS_write);
+		asm.svc80();
+	}
+	// The signal stub is installed as the sigaction trampoline (sa_tramp). The kernel enters
+	// it with X0 = handler, X1 = infostyle, X2 = signum, X3 = siginfo, X4 = ucontext and
+	// X5 = sigreturn token. It calls RiRuntime.signal(signum, siginfo, ucontext) and, if
+	// that returns, resumes the interrupted context with sigreturn(ucontext, infostyle, token).
+	def genSignalHandlerStub() {
+		var handler_meth = mach.runtime.getRiSignal();
+		if (handler_meth == null) return;
+		mach.runtime.bindAddr(CiRuntimeModule.SIGNAL_STUB, w);
+
+		// save the kernel's arguments; Virgil code may clobber every register
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 48, 0);
+		asm.stur_x_r_r_i9(Arm64Regs.R1, Regs.SP, 0);	// infostyle
+		asm.stur_x_r_r_i9(Arm64Regs.R4, Regs.SP, 8);	// ucontext
+		asm.stur_x_r_r_i9(Arm64Regs.R5, Regs.SP, 16);	// sigreturn token
+		asm.stur_x_r_r_i9(Arm64Regs.R2, Regs.SP, 24);	// signum
+		asm.stur_x_r_r_i9(Arm64Regs.R3, Regs.SP, 32);	// siginfo
+
+		// call RiRuntime.signal(signum: int, siginfo: Pointer, ucontext: Pointer); X0 is "this"
+		asm.movq_r_u16(Arm64Regs.R0, 0);			// "this" = null
+		asm.ldur_x_r_r_i9(Arm64Regs.R1, Regs.SP, 24);	// signum
+		asm.ldur_x_r_r_i9(Arm64Regs.R2, Regs.SP, 32);	// siginfo
+		asm.ldur_x_r_r_i9(Arm64Regs.R3, Regs.SP, 8);	// ucontext
+		asm.bl_i26(patcher.REL_IMM26_MARKER);
+		patcher.record(PatchKind.ARM64_REL_IMM26, mach.addrOfMethod(handler_meth));
+
+		// RiRuntime.signal returned: resume the interrupted context
+		mach.runtime.bindAddr(CiRuntimeModule.SIGNAL_RESTORER, w);
+		asm.ldur_x_r_r_i9(PARAM0, Regs.SP, 8);	// ucontext
+		asm.ldur_x_r_r_i9(PARAM1, Regs.SP, 0);	// infostyle
+		asm.ldur_x_r_r_i9(PARAM2, Regs.SP, 16);	// token
+		asm.movd_r_u16(SYSNUM, SYS_sigreturn);
+		asm.svc80();
+		asm_exit_code(-1);			// sigreturn does not return on success
+	}
+	// Install {handler} for {signo} with sigaction(). Darwin's struct __sigaction is
+	//   [0]: sa_handler, [8]: sa_tramp, [16]: sa_mask (32 bits), [20]: sa_flags (32 bits)
+	// and the kernel enters sa_tramp, not sa_handler. The handlers installed here are fatal
+	// stubs that ignore their arguments and exit, so the handler serves as its own trampoline.
+	def genSigHandlerInstall(signo: int, handler: Addr) {
+		asm.subq_r_r_u12_u1(Regs.SP, Regs.SP, 32, 0); // 16-byte stack alignment
+		codegen.emitPoolLoad(Arm64Regs.R9, handler);
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 0);	// sa_handler
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 8);	// sa_tramp
+		asm.movq_r_u16(Arm64Regs.R9, 0);
+		asm.movkq_r_i16_u2(Arm64Regs.R9, SA_SIGINFO, 2);	// sa_flags in the upper half
+		asm.stur_x_r_r_i9(Arm64Regs.R9, Regs.SP, 16);	// sa_mask = 0, sa_flags
+		asm.movd_r_u16(PARAM0, u16.view(signo));
+		asm.addq_r_r_u12_u1(PARAM1, Regs.SP, 0, 0);	// &sigaction
+		asm.movq_r_u16(PARAM2, 0);			// no old sigaction
+		asm.movd_r_u16(SYSNUM, SYS_sigaction);
+		asm.svc80();
+		asm.addq_r_r_u12_u1(Regs.SP, Regs.SP, 32, 0);
+	}
+	def genFatalStub(ex: string, addr: Addr) {
+		w.bind(addr);
+		// 1. encode a call to write() on stderr
+		var msgAddr = Addr.new(mach.codeRegion, null, 0);
+		asm.movd_r_u16(PARAM0, 2);			// stderr
+		codegen.emitPoolLoad(PARAM1, msgAddr);		// buffer address
+		asm.movd_r_u16(PARAM2, u16.view(ex.length + 1));	// write size
+		asm.movd_r_u16(SYSNUM, SYS_write);
+		asm.svc80();
+		// 2. encode a call to exit()
+		asm_exit_code(-1);
+		// 3. flush constant pool
+		codegen.flushPool();
+		// 4. output message at end of code
+		w.bind(msgAddr);
+		w.putb('!');
+		w.puta(ex);
+		w.atEnd();
+	}
+}
+
