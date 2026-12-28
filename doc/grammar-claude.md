@@ -92,8 +92,9 @@ DottedVarExpr ::= id TypeArgs? ('.' (id TypeArgs? | AnnotationName))*
 
 ```
 AnnotationTypeDecl ::= AnnotationName ('[' AnnParam,* ']')? (';' | Members)   // only 'def' members allowed
-AnnotationAlias    ::= AnnotationName '=' Annotation+ ';'                     // e.g. def @hot = @inline @cold;
+AnnotationAlias    ::= AnnotationName ('[' AnnParam,* ']')? '=' Annotation+ ';'   // e.g. def @hot = @inline @cold;
 AnnParam           ::= Anns id ':' TypeRef ('=' Expr)?
+                     | Anns AnnotationName '*'? (':' AnnotationName)? ('=' Expr)?   // its value is an annotation, or a list with '*'
 ```
 
 The name of an annotation type or alias is written with its `@` (e.g. `type @foo;`,
@@ -107,6 +108,10 @@ of the file's synthetic component, alongside top-level `def`s).
 - An alias expansion is a run of annotations separated by whitespace, written as they would be in
   front of a declaration. Commas are not allowed, since `def a = 1, b = 2;` uses them to separate
   declarators.
+- In an `AnnParam`, the last annotation is the parameter's name unless an `id` follows it:
+  `[@required @p]` declares `@p`, which accepts any annotation. `@p: @b` accepts only a `@b`, and
+  `@p*` and `@p*: @b` accept a list. The verifier does not support declared types and lists yet.
+  A parameter cannot have the name of a built-in annotation. An alias's expansion can use `@p` as an argument or attach it: `def @f[@p] = @a[@p] @p;`.
 - `@file` is the only remaining `@`-keyword form.
 
 ### Variant constraints (checked by the parser or verifier)
@@ -255,6 +260,8 @@ MemberRef ::= id TypeArgs?                   // named member; keywords are accep
             | '[]=' | '[]'                   // index operator members
 
 Term ::= [annotations] Annotation+ '(' ...   // annotated parenthesized expression
+       | [annotations] Annotation            // annotation value; not followed by '(' or the start of another Term
+       | [annotations] AnnotationName        // followed by '.', e.g. the '@p' in '@p.x'
        | 'if' '(' Expr,+ ')'                 // if-expression; the verifier checks for exactly 3 args
        | 'fun' FunHead ReturnTypeAndBody     // [fun-exprs]
        | 'true' | 'false' | 'null'
@@ -313,12 +320,14 @@ method with no return type). Enums and components cannot have hints.
 ```
 Annotation     ::= AnnotationName ('[' AnnArg,* ']')?   // not followed by '.'
 AnnotationName ::= '@' IdentStart IdentMiddle*          // must not be a keyword
-AnnArg         ::= Annotation* (id ':')? AnnValue?      // with no value and no 'id:', the last
-                                                        // annotation is the value
-AnnValue       ::= AnnotationName Suffix* (BinOp SubExpr)* | Expr
+AnnArg         ::= Annotation* ((id | AnnotationName) ':')? Expr?   // with no value and no name, the last
+                                                                    // annotation is the value
 ```
 
 `@name` followed by `.` is an annotation *reference* (an expression), not an annotation.
+
+The parser accepts an annotation value wherever it accepts a `Term`, but the verifier only allows one
+inside an annotation's arguments. `@p[0]` is always an annotation with an argument; `(@p)[0]` is an index.
 
 ---
 

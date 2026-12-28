@@ -1,4 +1,4 @@
-// Copyright 2011 Google Inc. All rights reserved.
+// Copyright 2011 Virgil authors. All rights reserved.
 // See LICENSE for details of Apache 2.0 license.
 
 // Keywords in Virgil III.
@@ -239,23 +239,42 @@ component Parser {
 	private def parseAnnotationDef(p: ParserState, file: VstFile, isPrivate: bool, anns: VstList<Annotation>) -> bool {
 		var id = parseAnnotationDeclName(p);
 		if (id == null) return false;
+		var params = if(p.curByte == '[', parseList(0, p, '[', COMMA, ']', parseAnnParam));
 		p.req1('=');
 		var expansion = parseAnnotations(p);   // "@a @b[x] ..."
 		if (expansion == null) p.error("annotation expected");
 		p.req1(';');
 		file.getSyntheticComponent();	// ensures the file has a verifier to report alias errors through
-		file.annotationAliases.put(VstAnnotationAlias.new(isPrivate, id, expansion).annotate(anns));
+		file.annotationAliases.put(VstAnnotationAlias.new(isPrivate, id, params, expansion).annotate(anns));
 		return true;
 	}
 	// AnnParam ::= Annotation* Id ':' TypeRef ('=' Expr)?
+	//	| Annotation* AnnotationName '*'? (':' AnnotationName)? ('=' Expr)?
 	def parseAnnParam(p: ParserState) -> ParamDecl {
 		var anns = parseAnnotations(p);
+		if (anns != null && !Char.isIdentStart(p.curByte)) return parseAnnotationParam(p, anns);
 		var id = parseIdentVoid(p).name;
 		p.req1(':');
 		var tref = parseTypeRef(p);
 		var init = if(p.opt1('=') >= 0, parseExpr(p));
 		var d = ParamDecl.new(id, tref).annotate(anns);
 		d.init = init;
+		d.isReadOnly = true;
+		return d;
+	}
+	// A parameter whose value is an annotation, or with '*', a list of them. Its name "@p" was parsed as the last of {anns}.
+	private def parseAnnotationParam(p: ParserState, anns: VstList<Annotation>) -> ParamDecl {
+		var rev = Lists.reverse(anns.list), last = rev.head;
+		if (last.args != null) p.errorAt(last.args.range(), "arguments not allowed on a parameter name");
+		var isList = p.opt1('*') >= 0, declared: Annotation;
+		if (p.opt1(':') >= 0) {
+			declared = parseAnnotation(p);
+			if (declared == null) p.error("annotation type expected");
+			else if (declared.args != null) p.errorAt(declared.args.range(), "arguments not allowed on an annotation type");
+		}
+		var d = ParamDecl.new(last.name, AnnotationParamTypeRef.new(last.name, isList, declared));
+		if (rev.tail != null) d.annotate(VstList.new(anns.src, Lists.reverse(rev.tail)));
+		if (p.opt1('=') >= 0) d.init = parseExpr(p);
 		d.isReadOnly = true;
 		return d;
 	}
@@ -431,7 +450,7 @@ component Parser {
 		var at = p.point(), tok = p.token(end - p.curPos);
 		return (at, tok);
 	}
-	// either "name: value" or just "value"
+	// "name: value", "@name: value", or just "value"
 	def parseAnnArg(p: ParserState) -> VstAnnArg {
 		var start = p.point();
 		// first, grab any annotations on the argument
@@ -441,6 +460,14 @@ component Parser {
 			var ann = parseAnnotation(p);
 			if (ann == null) break;
 			anns = List.new(ann, anns);
+		}
+		if (p.curByte == ':' && anns != null) {
+			// the last annotation is the name of an annotation parameter
+			var last = anns.head;
+			if (last.args != null) p.errorAt(last.args.range(), "arguments not allowed on a parameter name");
+			p.advance1();
+			var e = parseExpr(p);
+			return VstAnnArg.new(last.name, e).annotate(VstList.new(p.end(start), Lists.reverse(anns.tail)));
 		}
 		// next, grab the optional id and colon
 		var pos = p.curPos, line = p.curLine, col = p.curCol;
@@ -457,8 +484,7 @@ component Parser {
 		// finally, the value, which may be an annotation or an expr,
 		// or empty if the value is an already parsed annotation and id is null
 		var e: Expr;
-		if (p.curByte == '@') e = parseAnnValue(p);
-		else if (p.curByte != COMMA && p.curByte != ']') e = parseExpr(p);
+		if (p.curByte != COMMA && p.curByte != ']') e = parseExpr(p);
 		else if (id == null) {
 			if (anns == null) return null; // empty argument
 			e = AnnotationExpr.new(anns.head);  // argument is last annotation
@@ -466,11 +492,11 @@ component Parser {
 		}
 		return VstAnnArg.new(if(id != null, id.name), e).annotate(VstList.new(p.end(start), Lists.reverse(anns)));
 	}
-	// An annotation used as a value, plus any suffixes: "@outer.@atomicity.value".
-	def parseAnnValue(p: ParserState) -> Expr {
+	// The annotation name before a '.', e.g. "@outer" in "@outer.@atomicity.value".
+	def parseAnnReceiver(p: ParserState) -> Expr {
 		var res = parseAnnotationName(p), at = res.0, tok = res.1;
 		if (tok == null) return null;
-		return addBinOpSuffixes(p, addTermSuffixes(p, AnnotationExpr.new(Annotation.new(at, tok, null))));
+		return AnnotationExpr.new(Annotation.new(at, tok, null));
 	}
 	def isRepHintMiddle(c: byte) -> bool {
 		return
@@ -1165,12 +1191,13 @@ component Parser {
 	def parseTerm(p: ParserState) -> Expr {
 		var ch = p.curByte;
 		if (ch == '@' && p.enableAnnotations) {
-			// hard to distinguish these from annotations used *as* expressions
+			// "@a (x)" is an annotated expression; "@a" or "@a[args]" not followed by an expression is a value
 			var anns = parseAnnotations(p);
 			if (anns != null) {
 				if (p.curByte == '(') {
 					return AnnotatedExpr.new(parseTerm(p)).annotate(anns);
 				}
+				if (anns.list.tail == null && !isTermStart(p.curByte)) return AnnotationExpr.new(anns.list.head);
 				p.error("annotations on expressions must be on parenthesized expressions");
 			}
 		}
@@ -1213,7 +1240,7 @@ component Parser {
 
 		if (Char.isIdentStart(ch)) return parseVarExpr(p);
 		if (Char.isDecimal(ch)) return parseNumber(p);
-		if (ch == '@' && p.enableAnnotations) return parseAnnValue(p);
+		if (ch == '@' && p.enableAnnotations) return parseAnnReceiver(p);
 
 		match (ch) {
 			'\'' => return parseByteLiteral(p);
@@ -1237,6 +1264,10 @@ component Parser {
 		}
 		p.error("invalid start of expression");
 		return null;
+	}
+	// Does {ch} start a term, and not also continue the expression before it, like '-' or '['?
+	private def isTermStart(ch: byte) -> bool {
+		return Char.isIdentStart(ch) || Char.isDecimal(ch) || ch == '@' || ch == '\'' || ch == '\"';
 	}
 	def parseParamExpr(p: ParserState) -> Expr {
 		// only "_" is allowed, not "__" or "_id"
