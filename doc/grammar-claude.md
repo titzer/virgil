@@ -273,6 +273,51 @@ HintArgs ::= '<' TypeRef,* '>'          // type hint:  #label<T>
 
 ---
 
+## Annotations (unstable: `-lang:annotations`)
+
+```
+File           ::= FileAnnotation* ToplevelDecl*
+FileAnnotation ::= '@file' '[' AnnArg,+ ']'
+
+ToplevelDecl   ::= ... | 'private'? 'type' AnnotationTypeDecl
+                       | 'private'? 'def'  AnnotationAlias
+
+AnnotationTypeDecl ::= AnnotationName ('[' AnnParam,* ']')? (';' | Members)       // only 'def' members
+AnnotationAlias    ::= AnnotationName ('[' AnnParam,* ']')? '=' Annotation+ ';'
+AnnParam           ::= Annotation* id ':' TypeRef ('=' Expr)?
+                     | Annotation* AnnotationName '*'? (':' AnnotationName)? ('=' Expr)?
+
+Annotation     ::= AnnotationName ('[' AnnArg,* ']')?   // not followed by '.'
+AnnotationName ::= '@' id                               // no space after '@'; id is not a keyword
+AnnArg         ::= Annotation* ((id | AnnotationName) ':')? Expr?   // with no value and no name, the last
+                                                                    // annotation is the value
+
+Stmt      ::= ... | Annotation+ (BlockStmt | 'var' ... | 'def' ...)
+Term      ::= ... | Annotation+ '(' Expr,* ')'          // annotated expression
+                  | Annotation                          // value; not followed by '(' or the start of a Term
+                  | AnnotationName                      // followed by '.', e.g. the '@p' in '@p.x'
+MemberRef ::= ... | AnnotationName                      // annotation query, e.g. x.@ann
+```
+
+`Annotation*` is allowed before:
+
+- a top-level declaration, including each kind of `private`, `import` and `export` declaration
+- a member, a variant case, and an enum case
+- a type parameter, a method or constructor parameter, and a packing parameter
+- a type use, i.e. a `TypeRef` (including after `extends`, `descriptor` and `describes`) or a `MemoryTypeRef`
+- the name in a `LayoutField`
+
+An annotation parameter named `@p` has an annotation as its value, optionally of a given annotation type
+(`@p: @b`), and `@p*` has a list of them. In an `AnnParam`, the last annotation is the parameter's name unless
+an `id` follows it: `[@required @p]` declares `@p`. An element of a list is written `(@p)[0]`, because `@p[0]`
+is an annotation with an argument.
+
+Annotations are only parsed for now. They are not checked, and have no effect. The exceptions are
+annotation queries, and annotations used as values outside of an annotation: these parse, but are then
+reported as errors.
+
+---
+
 ## Lexical
 
 ```
