@@ -327,7 +327,8 @@ AnnArg         ::= Annotation* ((id | AnnotationName) ':')? Expr?   // with no v
 `@name` followed by `.` is an annotation *reference* (an expression), not an annotation.
 
 The parser accepts an annotation value wherever it accepts a `Term`, but the verifier only allows one
-inside an annotation's arguments. `@p[0]` is always an annotation with an argument; `(@p)[0]` is an index.
+inside an annotation's arguments. `@p[0]` always parses as an annotation with an argument, but is an
+element of the list if `@p` is declared as `@p*`.
 
 ---
 
