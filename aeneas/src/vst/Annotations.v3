@@ -47,6 +47,7 @@ component BuiltinAnnotationSource {
 		file.classes.put(c.decl);
 		return root;
 	}
+	def targetKinds(file: VstFile) -> VstEnum { return file.enums[0]; }
 	def find(file: VstFile, name: string) -> VstAnnotationDecl {
 		for (i < file.annotationDecls.length) {
 			var decl = file.annotationDecls[i];
@@ -61,11 +62,16 @@ component BuiltinAnnotationSource {
 // everything that they can refer to, so resolved annotations wait in a queue until the end of verification.
 class AnnotationChecker(verifier: Verifier) {
 	private def queue = Vector<(Annotation, VstCompoundVerifier, VstAnnotationAlias)>.new();
+	private def attached = Vector<(List<Annotation>, VstCompoundVerifier)>.new();
 	private def ERROR = verifier.ERROR;
 
 	// {alias} is the alias whose expansion {ann} is in, if any.
 	def add(ann: Annotation, cv: VstCompoundVerifier, alias: VstAnnotationAlias) {
 		queue.put(ann, cv, alias);
+	}
+	// Add {anns}, all the annotations attached to one thing.
+	def addAttached(anns: List<Annotation>, cv: VstCompoundVerifier) {
+		attached.put(anns, cv);
 	}
 	def check() {
 		var vst = verifier.prog.vst;
@@ -80,7 +86,8 @@ class AnnotationChecker(verifier: Verifier) {
 		// checking an argument can add to the queue, e.g. for "@a[@b (1)]"
 		for (i = 0; i < queue.length && ERROR.notTooMany; i++) checkArgs(queue[i]);
 	}
-	// Evaluate all annotations, once they and everything that they refer to are known to be correct.
+	// Evaluate all annotations, once they and everything that they refer to are known to be correct. Then check
+	// what they are attached to, which depends on the values of the annotations on annotation types.
 	def evaluate(evaluator: AnnotationEvaluator) {
 		var vst = verifier.prog.vst;
 		for (i < vst.annotationDecls.length) evalDefaults(vst.annotationDecls[i].getParams(), evaluator);
@@ -91,6 +98,9 @@ class AnnotationChecker(verifier: Verifier) {
 			if (ann.alias == null) evaluator.eval(ann);
 			else for (e in ann.expanded) evaluator.eval(e);
 		}
+		if (!ERROR.noErrors) return;
+		var targetChecker = AnnotationTargetChecker.new(vst.builtins);
+		for (i = 0; i < attached.length && ERROR.notTooMany; i++) targetChecker.check(attached[i]);
 	}
 	private def evalDefaults(params: List<ParamDecl>, evaluator: AnnotationEvaluator) {
 		for (l = params; l != null; l = l.tail) evaluator.checkDefault(l.head);
@@ -490,5 +500,83 @@ class AnnotationArgSsaGen extends VstSsaGen {
 			x: Val => return env.addVal(t, x);
 			_ => return env.addVal(t, null);
 		}
+	}
+}
+
+// Checks that annotations are attached only to the kinds of things that the @target annotations on their types
+// allow, and more than once to the same thing only if their types are @repeatable. Annotations used as values are
+// not attached to anything, so they are not checked.
+class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
+	private def ALL = -1L;
+	private def kinds = BuiltinAnnotationSource.targetKinds(builtins.file);
+
+	// Check {anns}, which are all the annotations attached to one thing.
+	def check(anns: List<Annotation>, cv: VstCompoundVerifier) {
+		var seen = Vector<VstAnnotationDecl>.new();
+		for (l = anns; l != null; l = l.tail) {
+			var ann = l.head;
+			if (ann.alias == null) checkAnnotation(ann, ann, seen, cv);
+			else for (e in ann.expanded) checkAnnotation(e, ann, seen, cv);
+		}
+	}
+	// Check {ann}, which is {written} or is in the expansion of the alias use {written}.
+	private def checkAnnotation(ann: Annotation, written: Annotation, seen: Vector<VstAnnotationDecl>, cv: VstCompoundVerifier) {
+		var decl = ann.binding;
+		if (decl == null) return;	// a parameter of an alias, e.g. in "def @w[@p] = @v[@p 1]"; depends on the use of @w
+		var targets = getTargets(decl);
+		if (targets != ALL && (targets & maskOf(ann.target)) == 0) {
+			var buf = describe(ann, written).put1(" cannot be attached to %s", ann.target.name);
+			var sep = ", only to ";
+			for (c in kinds.cases) {
+				if ((targets & (1L << u6.!(c.tag))) == 0) continue;
+				buf.puts(sep).puts(c.name());
+				sep = ", ";
+			}
+			error(written, buf, cv);
+		}
+		for (i < seen.length) {
+			if (seen[i] != decl) continue;
+			if (findOn(decl, builtins.repeatable).length == 0) {
+				error(written, describe(ann, written).puts(" is attached more than once, but is not @repeatable"), cv);
+			}
+			return;
+		}
+		seen.put(decl);
+	}
+	// The set of target kinds allowed by all the @target annotations on {decl}, or {ALL} if there are none.
+	private def getTargets(decl: VstAnnotationDecl) -> long {
+		var found = findOn(decl, builtins.target);
+		if (found.length == 0) return ALL;
+		var set = 0L;
+		for (i < found.length) {
+			match (found[i].value.values[0]) {
+				x: Box<int> => set |= x.val;
+				x: Box<long> => set |= x.val;
+				_ => ;	// the empty set
+			}
+		}
+		return set;
+	}
+	// Find the annotations of type {meta} that are attached to {decl}, directly or through an alias.
+	private def findOn(decl: VstAnnotationDecl, meta: VstAnnotationDecl) -> Vector<Annotation> {
+		var vec = Vector<Annotation>.new();
+		if (decl.annotations == null) return vec;
+		for (l = decl.annotations.list; l != null; l = l.tail) {
+			var ann = l.head;
+			if (ann.binding == meta) vec.put(ann);
+			if (ann.expanded != null) for (e in ann.expanded) if (e.binding == meta) vec.put(e);
+		}
+		return vec;
+	}
+	private def maskOf(kind: VSTKind) -> long {
+		for (c in kinds.cases) if (Strings.equal(c.name(), kind.name)) return 1L << u6.!(c.tag);
+		return V3.fail1("no target kind for %s", kind.name);
+	}
+	private def describe(ann: Annotation, written: Annotation) -> StringBuilder {
+		var buf = StringBuilder.new().put1("annotation \"%s\"", ann.name.image);
+		return if(written.alias == null, buf, buf.put1(", from alias \"%s\",", written.name.image));
+	}
+	private def error(written: Annotation, buf: StringBuilder, cv: VstCompoundVerifier) {
+		cv.errAtRange(written.name.range()).set("AnnotationError", buf.toString());
 	}
 }
