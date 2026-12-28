@@ -13,6 +13,9 @@ class Verifier(compiler: Compiler, prog: Program) {
 	var exportMap: PartialMap<string, ExportDecl>;  // also maps imports, to null
 	var methodOverrideChecks: List<(VstCompoundVerifier, VstMethod)>;
 	var numImports = 0;
+	def var annotationChecker: AnnotationChecker;
+
+	new() { annotationChecker = AnnotationChecker.new(this); }
 
 
 	def forAll<T>(vec: Vector<T>, do: T -> void) {
@@ -48,6 +51,8 @@ class Verifier(compiler: Compiler, prog: Program) {
 			var h = l.head;
 			h.0.checkMethodOverride(h.1);
 		}
+
+		annotationChecker.check(); // after the types of everything that arguments can refer to are known
 
 		typeCache = null; // typeCache for type vars is now dead
 		if (ERROR.noErrors) {
@@ -501,6 +506,7 @@ class Verifier(compiler: Compiler, prog: Program) {
 		var cv = alias.verifier, map: Map<string, Decl> = Strings.newMap();
 		for (l = alias.getParams(); l != null; l = l.tail) {
 			var param = l.head;
+			param.ofAlias = true;
 			cv.checkParam(param, map);
 			cv.checkAnnotationParam(param);
 			param.vtype = cv.resolveType(param.tref, cv.compound.typeEnv);
@@ -876,7 +882,7 @@ class VstCompoundVerifier {
 		}
 	}
 	// Resolve each annotation's name and record what kind of construct it is attached to.
-	// This is the single entry point for annotation name resolution; argument checking comes later.
+	// This is the single entry point for annotation name resolution; {AnnotationChecker} checks the arguments later.
 	def resolveAnnotations(anns: VstList<Annotation>, target: VSTKind) {
 		if (anns == null || anns.list == null) return;
 		for (l = anns.list; l != null; l = l.tail) resolveAnnotation(l.head, target);
@@ -892,6 +898,8 @@ class VstCompoundVerifier {
 		}
 		resolveAnnotationArgs(ann);
 		if (ann.alias != null) expandAliasUse(ann);
+		else if (ann.binding != null) bindArgs(ann);
+		if (ann.boundArgs != null) verifier.annotationChecker.add(ann, this, aliasScope);
 	}
 	// Find the parameter that {ann} refers to, if it is in an alias's expansion. Parameters hide other annotations.
 	private def findAliasParam(ann: Annotation) -> ParamDecl {
@@ -911,7 +919,7 @@ class VstCompoundVerifier {
 		}
 		verifier.resolveAlias(alias);
 		if (alias.invalid) return;	// already reported; the expansion could be cyclic
-		ann.boundArgs = bindAliasArgs(ann);
+		bindArgs(ann);
 		if (ann.target == VSTKind.None) return;	// in another alias's expansion, which is copied at its own uses
 		var vec = Vector<Annotation>.new();
 		addExpansion(ann, vec);
@@ -921,10 +929,12 @@ class VstCompoundVerifier {
 				ann.name.image, ann.expanded.length));
 		}
 	}
-	// Match the arguments of an alias use to the alias's parameters: named arguments first, then positional
-	// ones to the remaining parameters, left to right. An omitted parameter's argument is null.
-	private def bindAliasArgs(use: Annotation) -> Array<Expr> {
-		var alias = use.alias, params = Lists.toArray(alias.getParams());
+	// Match the arguments of {use} to the parameters of its annotation type or alias: named arguments first,
+	// then positional ones to the remaining parameters, left to right. An omitted parameter's argument is null.
+	private def bindArgs(use: Annotation) {
+		var numErrors = ERROR.numErrors;
+		var params = Lists.toArray(use.getParams());
+		var what = if(use.alias != null, "annotation alias", "annotation type"), name = use.name.image;
 		var bound = Array<Expr>.new(params.length), given = Array<bool>.new(params.length);
 		var args = if(use.args != null, use.args.list);
 		for (l = args; l != null; l = l.tail) {
@@ -933,12 +943,13 @@ class VstCompoundVerifier {
 			var i = 0;
 			while (i < params.length && !Strings.equal(params[i].name(), arg.name.image)) i++;
 			if (i == params.length) {
-				errAtToken(arg.name).set("AnnotationError", Strings.format2("annotation alias \"%s\" has no parameter \"%s\"", alias.name(), arg.name.image));
+				errAtToken(arg.name).set("AnnotationError", Strings.format3("%s \"%s\" has no parameter \"%s\"", what, name, arg.name.image));
 			} else if (given[i]) {
 				errAtToken(arg.name).set("AnnotationError", Strings.format1("more than one argument for parameter \"%s\"", arg.name.image));
 			} else {
 				given[i] = true;
-				bound[i] = checkAliasArg(params[i], arg);
+				if (arg.value != null) bound[i] = checkArgForm(params[i], arg);
+				else errAtToken(arg.name).set("AnnotationError", Strings.format1("no value for parameter \"%s\"", arg.name.image));
 			}
 		}
 		var next = 0;
@@ -947,25 +958,25 @@ class VstCompoundVerifier {
 			if (arg == null || arg.name != null) continue;
 			while (next < params.length && given[next]) next++;
 			if (next == params.length) {
-				var msg = if(params.length == 0,
-					Strings.format1("annotation alias \"%s\" does not take arguments", alias.name()),
-					Strings.format1("too many arguments for annotation alias \"%s\"", alias.name()));
-				errAtRange(arg.range()).set("AnnotationError", msg);
+				errAtRange(arg.range()).set("AnnotationError", Strings.format2(
+					if(params.length == 0, "%s \"%s\" does not take arguments", "too many arguments for %s \"%s\""), what, name));
 				break;
 			}
 			given[next] = true;
-			bound[next] = checkAliasArg(params[next], arg);
+			bound[next] = checkArgForm(params[next], arg);
 		}
 		for (i < params.length) {
-			var p = params[i];
-			if (!given[i] && p.isAnnotation() && p.init == null) {
-				errAtToken(use.name).set("AnnotationError", Strings.format2("annotation alias \"%s\" requires an argument for parameter \"%s\"", alias.name(), p.name()));
-			}
+			if (!given[i] && params[i].isAnnotation() && params[i].init == null) MissingAnnotationArg(use, params[i]);
 		}
-		return bound;
+		use.boundArgs = bound;
+		use.invalidArgs = ERROR.numErrors > numErrors;
 	}
-	// The argument for an annotation parameter must be an annotation. Other arguments are not type checked yet.
-	private def checkAliasArg(param: ParamDecl, arg: VstAnnArg) -> Expr {
+	def MissingAnnotationArg(use: Annotation, param: ParamDecl) {
+		errAtToken(use.name).set("AnnotationError", Strings.format3("%s \"%s\" requires an argument for parameter \"%s\"",
+			if(use.alias != null, "annotation alias", "annotation type"), use.name.image, param.name()));
+	}
+	// The argument for an annotation parameter must be an annotation. The rest is up to {AnnotationChecker}.
+	private def checkArgForm(param: ParamDecl, arg: VstAnnArg) -> Expr {
 		return if(!param.isAnnotation() || checkAnnotationValue(param, arg.value), arg.value);
 	}
 	// Check that {value}, an argument or default for an annotation parameter, is an annotation.
@@ -1294,7 +1305,7 @@ class VstCompoundVerifier {
 			if (declared.alias != null) {
 				errAtToken(declared.name).set("AnnotationError", Strings.format1("\"%s\" is an alias, not an annotation type", declared.name.image));
 			} else if (declared.binding != null) {
-				errAtToken(declared.name).set("AnnotationError", "annotation parameters with a declared type are not supported yet");
+				tref.binding = declared.binding.getDeclaredType();
 			}
 		}
 		if (tref.isList) errAtDecl(param).set("AnnotationError", "annotation list parameters are not supported yet");
@@ -2103,19 +2114,23 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			}
 		} else {
 			// "expr.var" -- a member of some other kind of expression
-			if (AnnotationExpr.?(expr.expr)) {	// an annotation query
-				var x = AnnotationExpr.!(expr.expr), cv = methodEnv.verifier;
-				cv.resolveAnnotation(x.ann, VSTKind.Value);
-				if (x.ann.binding != null || x.ann.alias != null) {
-					errAtRange(x.range()).set("AnnotationError", "annotation queries are not supported yet");
-				}
-				return VarBinding.None;
-			}
+			if (AnnotationExpr.?(expr.expr)) return lookupAnnotationMember(expr, AnnotationExpr.!(expr.expr).ann);
 			etype = inferClosedType(expr.expr);
 			binding = methodEnv.lookupExprMember(expr, etype, false);
 		}
 		if (binding.none()) errAtToken(expr.ident.name).UnresolvedMember(expr.ident.name, inType, etype);
 		return binding;
+	}
+	// "@a.name", an annotation query
+	def lookupAnnotationMember(expr: VarExpr, ann: Annotation) -> VarBinding {
+		return UnsupportedQuery(ann);
+	}
+	def UnsupportedQuery(ann: Annotation) -> VarBinding {
+		methodEnv.verifier.resolveAnnotation(ann, VSTKind.Value);
+		if (ann.binding != null || ann.alias != null) {
+			errAtRange(ann.range()).set("AnnotationError", "annotation queries are not supported yet");
+		}
+		return VarBinding.None;
 	}
 	def visitString(expr: StringExpr, outer: Type) -> Type {
 		var vst = methodEnv.verifier.verifier.prog.vst;
