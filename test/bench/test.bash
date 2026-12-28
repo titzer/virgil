@@ -44,6 +44,10 @@ for target in $(get_io_targets); do
 	continue # TODO: too slow
     fi
 
+    if [ "$target" = wasm-wasi1 ]; then
+	continue # same code as wasm-wave
+    fi
+
     T=$OUT/$target
     mkdir -p $T
 

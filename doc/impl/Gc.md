@@ -108,6 +108,12 @@ Pointers to read-write pointers, which are updated by compiled code and the runt
  * `SHADOW_STACK_CUR_PTR` - (location of) read-write pointer to the current shadow stack top
  * `SHADOW_STACK_END_PTR` - (location of) read-write pointer to the end of the current shadow stack
 
+### Shadow stack
+
+Targets that cannot walk their execution stack, such as linear-memory Wasm, save references that are live across a safepoint to a *shadow stack*.
+It is enabled by `-rt.gc`, has a default size of 1MB, and can be sized with `-shadow-stack-size=<size>` or `-shadow-stack-percent=<percent of heap>`.
+The region is placed at the end of memory, so that overflowing it traps.
+
 ### Encoding of `CiRuntime` metadata
 
 The compiler and runtime must agree on the *encoding*, i.e. the binary format of all metadata.
@@ -116,6 +122,12 @@ It's particularly important that this metadata be encoded in a space- and time- 
 Key primitive types are:
 
  * the `length-bitmap#N` type: a N-bit word, where the highest `1` bit set indicates the length, and the remaining low-order bits represent a bitmap of that length. If bit `N` is set, then the low `N-1` bits represent an index into an entry in an extended table that encodes larger bitmaps.
+
+### Saves and restores around safepoints
+
+`ShadowStackSpiller` places the saves and restores, both for the shadow stack and for the global register allocator.
+Two options help test it: `-verify-spills` checks the resulting code of each method with an abstract interpreter, and `-spill-stress=<int>` selects naive placements.
+The `test/spill` suite combines them.
 
 ### Organization of GC stackmap metadata
 

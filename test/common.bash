@@ -35,6 +35,10 @@ AENEAS_LOC=${AENEAS_LOC:=${VIRGIL_LOC}/aeneas/src}
 V3C_HEAP_SIZE=${V3C_HEAP_SIZE:=}  # if unset, chosen per target in compile_aeneas
 TEST_GC_WASM=${TEST_GC_WASM:=1}
 
+# JVM arguments for running Aeneas from a JAR. By default the JVM never compiles
+# methods as large as the one that evaluates operators in the interpreter.
+AENEAS_JVM_TUNING=${AENEAS_JVM_TUNING:="-XX:-DontCompileHugeMethods"}
+
 # Progress arguments. By default the inline (i) mode is used, while the CI sets
 # it to character (c) mode
 PROGRESS_ARGS=${PROGRESS_ARGS:=i}
@@ -205,11 +209,9 @@ function run_io_test() {
 	    diff $test.$check $P.$check | tee $P.$check.diff
 	    DIFF=${PIPESTATUS[0]}
 	    if [ "$DIFF" != 0 ]; then
-		if [ -f failures.$target ]; then
-		    grep $test failures.$target
-		    if [ $? = 0 ]; then
-			continue # test was found in expected failures
-		    fi
+		# Expected failures can be listed for a target, or for one runner of a target.
+		if cat failures.$target failures.${R#run-} 2> /dev/null | grep $test; then
+		    continue
 		fi
 		trace_test_fail $P.$check.diff
 		return 1
@@ -472,7 +474,7 @@ function get_io_targets() {
 		result="$result jar"
 		;;
 	    wasm)
-		result="$result wasm-wave" #TODO: wasm-linux
+		result="$result wasm-wave wasm-wasi1" #TODO: wasm-linux
 		;;
             wasm-gc)
                 result="$result wasm-gc-wasi1"
@@ -489,7 +491,7 @@ function is_gc_target() {
 	x86-darwin|x86-64-darwin|x86-linux|x86-64-linux|arm64-linux|riscv64-linux)
 	    return 0
 	    ;;
-	wasm)
+	wasm|wasm-wave|wasm-wasi1)
 	    [ "$TEST_GC_WASM" != 0 ] && return 0
 	    ;;
     esac

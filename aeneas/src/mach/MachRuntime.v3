@@ -23,7 +23,8 @@ class MachRuntime(mach: MachProgram) {
 	var gc: MachRtGcTables;
 
 	var heapSize = long.view(CLOptions.HEAP_SIZE.get());
-	var shadowStackSize: long;
+	var shadowStackSize: long; // only nonzero for targets that call {enableShadowStack}
+	var shadowStackAlign: Alignment;
 
 	// Object header tag encoding (low 2 bits) depends on whether descriptors are enabled.
 	var descriptors: bool;
@@ -53,13 +54,25 @@ class MachRuntime(mach: MachProgram) {
 			mixedArrayTag = 0b11;
 			refArrayTag = 0b11; // reference arrays use the mixed-array encoding
 		}
-		shadowStackSize = long.view(CLOptions.SHADOW_STACK_SIZE.get());
-		if (shadowStackSize == 0) {
-			var percent = CLOptions.SHADOW_STACK_PERCENT.get();
-			if (percent > 100) percent = 100;
-			if (percent > 0) shadowStackSize = (heapSize / 100) * percent;
-		}
 		checkSizes();
+	}
+
+	// Reserve a shadow stack, for targets where the GC cannot scan the execution stack.
+	def enableShadowStack(endAlign: Alignment) {
+		shadowStackAlign = endAlign;
+		var size = CLOptions.SHADOW_STACK_SIZE, percent = CLOptions.SHADOW_STACK_PERCENT.get();
+		if (size.get() != size.init) shadowStackSize = long.view(size.get());
+		else if (percent > 0) shadowStackSize = (heapSize / 100) * if(percent > 100u, 100L, long.view(percent));
+		else if (CLOptions.RT_GC.get()) shadowStackSize = long.view(size.init);
+
+		var max = maxRegionSize();
+		if (shadowStackSize < 0 || shadowStackSize > max) {
+			return sizeError("shadow-stack-size", shadowStackSize, max);
+		}
+		var total = heapSize + shadowStackSize;
+		if (total < 0 || total > max) {
+			return sizeError("heap-size + shadow-stack-size", total, max);
+		}
 	}
 
 	// Conservative upper bound on the highest virtual address used by the program image.
@@ -69,7 +82,6 @@ class MachRuntime(mach: MachProgram) {
 		sum += long.view(CLOptions.RESERVED_CODE_SIZE.get());
 		sum += long.view(CLOptions.RUNTIME_CODE_SIZE.get());
 		sum += heapSize;
-		sum += shadowStackSize;
 		sum += CODE_DATA_ALLOWANCE;
 		return sum;
 	}
@@ -79,22 +91,18 @@ class MachRuntime(mach: MachProgram) {
 	}
 	// Report compile-time error if needed or requested section sizes cannot fit in the address width.
 	def checkSizes() {
-		var width = mach.data.addressWidth;
-		var max = if(width >= 64, long.max, (1L << byte.!(width - 1)) - 1);
+		var max = maxRegionSize();
 		if (heapSize < 0 || heapSize > max) {
 			return sizeError("heap-size", heapSize, max);
-		}
-		if (shadowStackSize < 0 || shadowStackSize > max) {
-			return sizeError("shadow-stack-size", shadowStackSize, max);
-		}
-		var total = heapSize + shadowStackSize;
-		if (total < 0 || total > max) {
-			return sizeError("heap-size + shadow-stack-size", total, max);
 		}
 		var stackSize = long.view(CLOptions.STACK_SIZE.get());
 		if (stackSize < 0 || stackSize > max) {
 			return sizeError("stack-size", stackSize, max);
 		}
+	}
+	private def maxRegionSize() -> long {
+		var width = mach.data.addressWidth;
+		return if(width >= 64, long.max, (1L << byte.!(width - 1)) - 1);
 	}
 	private def sizeError(what: string, size: long, max: long) {
 		var msg = if(size < 0,
@@ -149,7 +157,8 @@ class MachRuntime(mach: MachProgram) {
 		if (src != null) return src.newExceptionDest(ex, source);
 		return getFatalAddress(ex);
 	}
-	def addHeapPointers(w: MachDataWriter) {
+	// Returns the first address after the reserved memory.
+	def addHeapPointers(w: MachDataWriter) -> long {
 		def C: CiRuntimeModule;
 		w.atEnd().align(mach.data.addressSize);
 
@@ -161,17 +170,23 @@ class MachRuntime(mach: MachProgram) {
 			addPtr(w, C.SHADOW_STACK_CUR_PTR);
 			addPtr(w, C.SHADOW_STACK_END_PTR);
 			addr = w.addr_end();
-			setAddr(C.SHADOW_STACK_START, addr);
-			setPtr(w, C.SHADOW_STACK_START_PTR, addr);
-			setPtr(w, C.SHADOW_STACK_CUR_PTR, addr);
-			setPtr(w, C.SHADOW_STACK_END_PTR, addr += shadowStackSize);
-			setAddr(C.SHADOW_STACK_END, addr);
 		}
 		setAddr(C.HEAP_START, addr);
 		setPtr(w, C.HEAP_CUR_LOC, addr);
 		setPtr(w, C.HEAP_END_LOC, addr += heapSize);
 		setAddr(C.HEAP_END, addr);
+		if (shadowStackSize > 0) {
+			// The shadow stack grows up and extends to the end of memory, so that overflow traps.
+			addr = mach.data.addrAlign.alignUp_i64(addr);
+			setAddr(C.SHADOW_STACK_START, addr);
+			setPtr(w, C.SHADOW_STACK_START_PTR, addr);
+			setPtr(w, C.SHADOW_STACK_CUR_PTR, addr);
+			addr = shadowStackAlign.alignUp_i64(addr + shadowStackSize);
+			setPtr(w, C.SHADOW_STACK_END_PTR, addr);
+			setAddr(C.SHADOW_STACK_END, addr);
+		}
 		w.atEnd();
+		return addr;
 	}
 	def addPtr(w: MachDataWriter, ptr: CiRuntime_Address) {
 		bindAddr(ptr, w);

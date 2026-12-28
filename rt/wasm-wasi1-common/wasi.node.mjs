@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { WASI } from 'wasi';
-import { argv, env } from 'node:process';
+import process, { argv, env } from 'node:process';
 
 var program_args = argv.slice(2);
 
 const wasi = new WASI({
-  returnOnExit: false,
+  returnOnExit: true, // exiting directly can crash V8's compiler threads
   version: 'preview1',
   args: program_args,
   env,
@@ -22,5 +22,5 @@ const bytes = readFileSync(argv[2]);
 const wasm = new WebAssembly.Module(bytes);
 const instance = new WebAssembly.Instance(wasm, importObject);
 
-var result = wasi.start(instance);
+process.exit(wasi.start(instance));
 

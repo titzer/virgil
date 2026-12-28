@@ -11,7 +11,7 @@ DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
 VIRGIL_LOC="$(cd "${DIR}/../.." && pwd)"
 OUT=$1
 
-JVM_ARGS="-client -Xms900m -Xmx900m -XX:+UseSerialGC"
+JVM_ARGS="-client -Xms900m -Xmx900m -XX:+UseSerialGC -XX:-DontCompileHugeMethods"
 
 cd "$VIRGIL_LOC"
 SRCS="aeneas/src/*/*.v3 $(cat aeneas/DEPS)"

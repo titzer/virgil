@@ -10,6 +10,8 @@ fi
 for target in $(get_io_targets); do
     if [ "$target" = "wasm-wave" ]; then
         continue # TODO: stacktrace tests for wasm-wave
+    elif [ "$target" = "wasm-wasi1" ]; then
+        continue # TODO: stacktrace tests for wasm-wasi1
     elif [ "$target" = "wasm-linux" ]; then
         continue # TODO: stacktrace tests for wasm-linux
     elif [ "$target" = "wasm-gc-wasi1" ]; then
