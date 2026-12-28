@@ -105,7 +105,9 @@ class ParamDecl extends VarDecl {
 	new(token: Token, tref: TypeRef) super(token, tref, null) { }
 	// Is this a parameter "@p" of an annotation type or alias, whose value is an annotation?
 	def isAnnotation() -> bool { return AnnotationParamTypeRef.?(tref); }
-	// For a parameter "@p: @b", the declaration of @b. Otherwise null.
+	// Is this a parameter "@ps*", whose value is a list of annotations?
+	def isAnnotationList() -> bool { return isAnnotation() && AnnotationParamTypeRef.!(tref).isList; }
+	// For a parameter "@p: @b" or "@p*: @b", the declaration of @b. Otherwise null.
 	def getAnnotationType() -> VstAnnotationDecl {
 		if (!isAnnotation()) return null;
 		var declared = AnnotationParamTypeRef.!(tref).declared;
@@ -553,6 +555,10 @@ class VstAnnotationDecl extends Decl {
 		declClass.annotations = annotations = anns;
 	}
 	def getParams() -> List<ParamDecl> { return if(params != null, params.list); }
+	def findParam(name: string) -> ParamDecl {
+		for (l = getParams(); l != null; l = l.tail) if (Strings.equal(l.head.name(), name)) return l.head;
+		return null;
+	}
 	def getDeclaredType() -> Type { return declClass.getDeclaredType(); }
 }
 
@@ -603,6 +609,7 @@ class Annotation(at: FilePoint, name: Token, args: VstList<VstAnnArg>) {
 	var use: Annotation;		// for a copy made by expansion: the alias use whose arguments its parameters refer to, which can itself be a copy
 	var target: VSTKind;		// where it is attached, set during resolution
 	var resolved: bool;		// name (and argument annotations) resolved; lists can be shared between declarations
+	var index: Expr;		// for "@ps[i]", where "@ps" is a list parameter: the index
 	var boundArgs: Array<Expr>;	// arguments by parameter index, null where defaulted; set during resolution
 	var invalidArgs: bool;		// an error was reported when matching the arguments to the parameters
 	var value: Record;		// an instance of the class for {binding}, set by {AnnotationEvaluator}
@@ -612,10 +619,17 @@ class Annotation(at: FilePoint, name: Token, args: VstList<VstAnnArg>) {
 		return FileRanges.add(at, name.range());
 	}
 	def setTarget(kind: VSTKind) { target = kind; }
+	// Is this "@ps", standing for all the annotations in a list parameter of the enclosing alias?
+	def isList() -> bool { return param != null && args == null && param.isAnnotationList(); }
 	// The parameters of the annotation type or alias that this refers to.
 	def getParams() -> List<ParamDecl> {
 		if (binding != null) return binding.getParams();
 		return if(alias != null, alias.getParams());
+	}
+	// Does the number of annotations that this alias use stands for depend on the lists given to the enclosing alias?
+	def dependsOnLists() -> bool {
+		if (expanded != null) for (e in expanded) if (e.isList()) return true;
+		return false;
 	}
 	// Copy this resolved annotation for one use of an alias, attached to {target}. The arguments are shared.
 	// Alias parameters in them refer to the arguments of {use}, which is null outside of any alias.
@@ -624,6 +638,7 @@ class Annotation(at: FilePoint, name: Token, args: VstList<VstAnnArg>) {
 		ann.binding = binding;
 		ann.alias = alias;
 		ann.param = param;
+		ann.index = index;
 		ann.boundArgs = boundArgs;
 		ann.target = target;
 		ann.resolved = true;
@@ -937,6 +952,8 @@ class Expr {
 	// point in the expression where execution happens, e.g. "e >+ e"
 	def point() -> FilePoint { return range(); }
 	def effectiveType() -> Type { return if(implicitType != null, implicitType, exactType); }
+	// The annotation that this is written as, if any, e.g. "@a[1]" or "(@ps)[i]".
+	def asAnnotation() -> Annotation { return null; }
 }
 // (exprs)
 class TupleExpr(exprs: VstList<Expr>) extends Expr {
@@ -951,7 +968,8 @@ class ArrayExpr(exprs: VstList<Expr>) extends Expr {
 // An annotation used as a value, e.g. the "@atomic" in "@clones_type[@atomic]", or the
 // "@outer" that a ".@name" query hangs off.
 class AnnotationExpr(ann: Annotation) extends Expr {
-	var param: VarExpr;		// in a method of an annotation type, if {ann} is a parameter: the read of its field
+	var param: Expr;		// in a method of an annotation type, if {ann} is a parameter: the read of its field
+	def asAnnotation() -> Annotation { return ann; }
 	def accept<E, R>(v: VstVisitor<E, R>, env: E) -> R { return v.visitAnnotationExpr(this, env); }
 	def range() -> FileRange { return ann.range(); }
 }
@@ -1077,10 +1095,21 @@ class IndexExpr(expr: Expr, exprs: VstList<Expr>) extends Expr {
 	var read: AppBinding;
 	var write: AppBinding;
 	var receiver: Expr = expr;
+	private var element: Annotation;
 
 	def accept<E, R>(v: VstVisitor<E, R>, env: E) -> R { return v.visitIndex(this, env); }
 	def range() -> FileRange { return FileRanges.add(FileRanges.ofExpr(expr), exprs.range()); }
 	def point() -> FilePoint { return exprs.range(); }
+	// "(@ps)[i]" means the same as "@ps[i]", which is parsed as an annotation.
+	def asAnnotation() -> Annotation {
+		var e = expr;
+		if (TupleExpr.?(e) && TupleExpr.!(e).exprs.length() == 1) e = TupleExpr.!(e).exprs.first();
+		if (element == null && AnnotationExpr.?(e)) {
+			var ann = AnnotationExpr.!(e).ann;
+			if (ann.args == null) element = Annotation.new(ann.at, ann.name, VstList.new(exprs.src, exprs.mapList(VstAnnArg.new(null, _))));
+		}
+		return element;
+	}
 }
 // expr[expr ... expr]
 class RangeExpr(expr: Expr, start: Expr, plus: bool, end: Expr) extends Expr {
@@ -1177,7 +1206,7 @@ type VarBinding {
 	case VariantCase(receiver: Type, member: VstCaseMember);
 	case VariantField(receiver: Type, member: VstField);	// writable if unboxed
 	case EnumConst(member: VstEnumCase);
-	case AnnotationParam(decl: ParamDecl);			// "@p.v" in an annotation's argument
+	case AnnotationParam(decl: ParamDecl);			// "@p.v" in an annotation's argument, or "@ps.length" if {decl} is "@ps"
 	case Inst(op: Operator, facts: Fact.set);		// instantiate {op}
 	case Apply(op: Operator, facts: Fact.set);		// apply {op} to receiver
 	case Partial(op: Operator, facts: Fact.set);		// partially apply {op} to receiver

@@ -893,13 +893,24 @@ class VstCompoundVerifier {
 		ann.target = target;
 		ann.param = findAliasParam(ann);
 		if (ann.param == null) resolveAnnotationName(ann, compound.typeEnv);
-		else if (ann.args != null) {
-			errAtRange(ann.args.range()).set("AnnotationError", Strings.format1("annotation parameter \"%s\" cannot be given arguments", ann.name.image));
-		}
+		else if (ann.args != null) ann.index = getIndex(ann, ann.param);
 		resolveAnnotationArgs(ann);
 		if (ann.alias != null) expandAliasUse(ann);
 		else if (ann.binding != null) bindArgs(ann);
-		if (ann.boundArgs != null) verifier.annotationChecker.add(ann, this, aliasScope);
+		if (ann.boundArgs != null || ann.index != null) verifier.annotationChecker.add(ann, this, aliasScope);
+	}
+	// Get the index in {ann}, a use of {param} with arguments, or report an error if it is not of the form "@ps[i]".
+	def getIndex(ann: Annotation, param: ParamDecl) -> Expr {
+		if (!param.isAnnotationList()) {
+			errAtRange(ann.args.range()).set("AnnotationError", Strings.format1("annotation parameter \"%s\" cannot be given arguments", ann.name.image));
+			return null;
+		}
+		var arg = ann.args.first();
+		if (ann.args.length() == 1 && arg.name == null && (arg.annotations == null || arg.annotations.length() == 0)) {
+			if (arg.value != null && arg.value.asAnnotation() == null) return arg.value;
+		}
+		errAtRange(ann.args.range()).set("AnnotationError", Strings.format1("annotation list \"%s\" must be given exactly one index", ann.name.image));
+		return null;
 	}
 	// Find the parameter that {ann} refers to, if it is in an alias's expansion. Parameters hide other annotations.
 	private def findAliasParam(ann: Annotation) -> ParamDecl {
@@ -924,10 +935,6 @@ class VstCompoundVerifier {
 		var vec = Vector<Annotation>.new();
 		addExpansion(ann, vec);
 		ann.expanded = vec.extract();
-		if (ann.target == VSTKind.Value && ann.expanded.length != 1) {
-			errAtToken(ann.name).set("AnnotationError", Strings.format2("annotation alias \"%s\" used as a value must stand for one annotation, not %d",
-				ann.name.image, ann.expanded.length));
-		}
 	}
 	// Match the arguments of {use} to the parameters of its annotation type or alias: named arguments first,
 	// then positional ones to the remaining parameters, left to right. An omitted parameter's argument is null.
@@ -966,7 +973,8 @@ class VstCompoundVerifier {
 			bound[next] = checkArgForm(params[next], arg);
 		}
 		for (i < params.length) {
-			if (!given[i] && params[i].isAnnotation() && params[i].init == null) MissingAnnotationArg(use, params[i]);
+			var p = params[i];
+			if (!given[i] && p.isAnnotation() && !p.isAnnotationList() && p.init == null) MissingAnnotationArg(use, p);
 		}
 		use.boundArgs = bound;
 		use.invalidArgs = ERROR.numErrors > numErrors;
@@ -975,15 +983,24 @@ class VstCompoundVerifier {
 		errAtToken(use.name).set("AnnotationError", Strings.format3("%s \"%s\" requires an argument for parameter \"%s\"",
 			if(use.alias != null, "annotation alias", "annotation type"), use.name.image, param.name()));
 	}
-	// The argument for an annotation parameter must be an annotation. The rest is up to {AnnotationChecker}.
+	// The argument for an annotation parameter must be an annotation, or a list of them. The rest is up to {AnnotationChecker}.
 	private def checkArgForm(param: ParamDecl, arg: VstAnnArg) -> Expr {
 		return if(!param.isAnnotation() || checkAnnotationValue(param, arg.value), arg.value);
 	}
-	// Check that {value}, an argument or default for an annotation parameter, is an annotation.
+	// Check that {value}, an argument or default for an annotation parameter, is an annotation, or for a list
+	// parameter, either one or a list of them.
 	private def checkAnnotationValue(param: ParamDecl, value: Expr) -> bool {
+		if (!param.isAnnotationList() || !ArrayExpr.?(value)) return checkSingleAnnotation(param, value);
+		var ok = true;
+		for (l = ArrayExpr.!(value).exprs.list; l != null; l = l.tail) if (!checkSingleAnnotation(param, l.head)) ok = false;
+		return ok;
+	}
+	private def checkSingleAnnotation(param: ParamDecl, value: Expr) -> bool {
+		if (value.asAnnotation() != null) return true;
 		var msg: string;
 		match (value) {
-			x: AnnotationExpr => return true;
+			x: ArrayExpr => msg = if(param.isAnnotationList(), "lists of annotations for parameter \"%s\" cannot be nested",
+				"value for parameter \"%s\" must be a single annotation, not a list");
 			x: VarExpr => msg = "computed annotation for parameter \"%s\" is not supported yet";
 			x: IfExpr => msg = "computed annotation for parameter \"%s\" is not supported yet";
 			x: IndexExpr => msg = "computed annotation for parameter \"%s\" is not supported yet";
@@ -1000,18 +1017,37 @@ class VstCompoundVerifier {
 	// Add what {ann} stands for when attached to {target}. {use} is the alias use that gives values to the
 	// parameters {ann} refers to, or null if {ann} is not in an expansion.
 	private def addExpanded(ann: Annotation, use: Annotation, target: VSTKind, vec: Vector<Annotation>) {
-		if (ann.param != null && use != null) {
+		if (ann.param != null && ann.args == null && use != null) {
 			var i = 0;
 			for (l = use.alias.getParams(); l.head != ann.param; l = l.tail) i++;
-			var arg = use.boundArgs[i];
+			var arg = use.boundArgs[i], before = vec.length;
 			// an argument was written where {use} was, so its own parameters are those of {use.use}
-			if (arg != null) addExpanded(AnnotationExpr.!(arg).ann, use.use, target, vec);
-			else if (AnnotationExpr.?(ann.param.init)) addExpanded(AnnotationExpr.!(ann.param.init).ann, null, target, vec);
-			return;		// if there is neither, an error is reported elsewhere
+			if (arg != null) addExpandedValue(arg, use.use, target, vec);
+			else if (ann.param.init != null) addExpandedValue(ann.param.init, null, target, vec);
+			if (arg != null && !ann.param.isAnnotationList()) checkExpandedSingle(arg.asAnnotation(), use.use, before, vec);
+			return;		// if there is neither, it is an empty list, or an error is reported elsewhere
 		}
 		var copy = ann.copyFor(use, target);
-		if (ann.alias == null) vec.put(copy);
+		if (ann.alias == null) vec.put(copy);	// for "@ps[i]", {AnnotationEvaluator} chooses the element
 		else if (ann.boundArgs != null) addExpansion(copy, vec);	// otherwise an error in it was already reported
+	}
+	// If {arg}, for a single annotation, stands for a number of them that was not known until now, check it. They were
+	// added to {vec} after the first {before}.
+	private def checkExpandedSingle(arg: Annotation, use: Annotation, before: int, vec: Vector<Annotation>) {
+		if (use == null || !arg.dependsOnLists()) return;	// checked by {AnnotationChecker}
+		var count = vec.length - before;
+		for (i = before; i < vec.length; i++) if (vec[i].isList()) return;	// still not known
+		if (count == 1) return;
+		var buf = StringBuilder.new().puts(AnnotationEvaluators.notSingle(arg, count));
+		errAtToken(arg.name).set("AnnotationError", AnnotationEvaluators.renderUses(use, buf).toString());
+	}
+	// Add what {value} stands for, an argument or default for an annotation parameter.
+	private def addExpandedValue(value: Expr, use: Annotation, target: VSTKind, vec: Vector<Annotation>) {
+		if (ArrayExpr.?(value)) {
+			for (l = ArrayExpr.!(value).exprs.list; l != null; l = l.tail) addExpandedValue(l.head, use, target, vec);
+		} else if (value.asAnnotation() != null) {
+			addExpanded(value.asAnnotation(), use, target, vec);
+		}
 	}
 	// Annotations inside an annotation's arguments: on an argument ("@a[@x v: 1]") and used as a
 	// value ("@a[@x]", "@a[v: @b[@x]]"). Other argument expressions are checked with the arguments.
@@ -1022,9 +1058,21 @@ class VstCompoundVerifier {
 			if (arg == null) continue;
 			resolveAnnotations(arg.annotations, VSTKind.AnnotationArg);
 			resolveAnnotationValue(arg.value);
+			if (arg.annotations != null && AnnotationExpr.?(arg.value)) checkListOnValue(arg.annotations.list, AnnotationExpr.!(arg.value).ann);
 		}
 	}
-	// Resolve annotations used as values in an argument or default, e.g. "@a", "@outer.@x", "[@a, @b]", "(@p)[0]".
+	// "@a[@ps @q]" attaches the list "@ps" to the argument "@q", but was probably meant to combine them.
+	private def checkListOnValue(anns: List<Annotation>, value: Annotation) {
+		for (l = anns; l != null; l = l.tail) {
+			var ann = l.head;
+			if (!ann.isList()) continue;
+			var a = ann.name.image, b = value.name.image;
+			var buf = StringBuilder.new().put2("annotation list \"%s\" cannot be attached to argument \"%s\"", a, b);
+			buf.put2("; use \"[%s, %s]\" to combine them", a, b);
+			errAtRange(ann.range()).set("AnnotationError", buf.toString());
+		}
+	}
+	// Resolve annotations used as values in an argument or default, e.g. "@a", "@outer.@x", "[@a, @b]", "(@ps)[0]".
 	def resolveAnnotationValue(e: Expr) {
 		match (e) {
 			x: AnnotationExpr => resolveAnnotation(x.ann, VSTKind.Value);	// recurses into its own args
@@ -1032,7 +1080,18 @@ class VstCompoundVerifier {
 			x: ArrayExpr => x.exprs.apply(resolveAnnotationValue);
 			x: TupleExpr => x.exprs.apply(resolveAnnotationValue);
 			x: IfExpr => x.exprs.apply(resolveAnnotationValue);
-			x: IndexExpr => { resolveAnnotationValue(x.expr); x.exprs.apply(resolveAnnotationValue); }
+			x: IndexExpr => {
+				var ann = x.asAnnotation();
+				if (ann == null) {
+					resolveAnnotationValue(x.expr);
+					x.exprs.apply(resolveAnnotationValue);
+				} else {
+					resolveAnnotation(ann, VSTKind.Value);
+					if (ann.binding != null || ann.alias != null) {
+						errAtRange(x.range()).set("AnnotationError", Strings.format1("\"%s\" is not a list of annotations", ann.name.image));
+					}
+				}
+			}
 			x: AppExpr => { resolveAnnotationValue(x.func); resolveAnnotationValue(x.args); }
 			x: BinOpExpr => { resolveAnnotationValue(x.left); resolveAnnotationValue(x.right); }
 		}
@@ -1339,8 +1398,7 @@ class VstCompoundVerifier {
 			}
 		}
 		tref.binding = if(tref.isList, V3Array.RO_TYPECON.create1(vtype), vtype);
-		if (tref.isList) errAtDecl(param).set("AnnotationError", "annotation list parameters are not supported yet");
-		else if (param.init != null) checkAnnotationValue(param, param.init);
+		if (param.init != null) checkAnnotationValue(param, param.init);
 		var decls = builtins.file.annotationDecls;
 		for (i < decls.length) {
 			if (Strings.equal(decls[i].name(), param.name())) {
@@ -2143,7 +2201,8 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			}
 		} else {
 			// "expr.var" -- a member of some other kind of expression
-			if (AnnotationExpr.?(expr.expr)) return lookupAnnotationMember(expr, AnnotationExpr.!(expr.expr).ann);
+			var ann = expr.expr.asAnnotation();
+			if (ann != null) return lookupAnnotationMember(expr, ann);
 			etype = inferClosedType(expr.expr);
 			binding = methodEnv.lookupExprMember(expr, etype, false);
 		}
@@ -2155,8 +2214,13 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		var cv = methodEnv.verifier;
 		if (!cv.isAnnotationType() || !VstField.?(cv.compound.memberMap[ann.name.image])) return UnsupportedQuery(ann);
 		// read the parameter like any other field of "this"
-		var param = VarExpr.new(null, null, VstIdent<TypeRef>.new(ann.name, 0, null));
-		AnnotationExpr.!(expr.expr).param = param;
+		var param: Expr = VarExpr.new(null, null, VstIdent<TypeRef>.new(ann.name, 0, null));
+		if (ann.args != null) {
+			var decl = cv.classDecl.annotationDecl.findParam(ann.name.image), index = cv.getIndex(ann, decl);
+			if (index == null) return VarBinding.None;
+			param = IndexExpr.new(param, VstList.new(ann.args.src, List.new(index, null)));
+		}
+		if (AnnotationExpr.?(expr.expr)) AnnotationExpr.!(expr.expr).param = param;
 		var etype = expr.expr.exactType = inferClosedType(param);
 		var binding = methodEnv.lookupExprMember(expr, etype, false);
 		if (binding.none()) errAtToken(expr.ident.name).UnresolvedMember(expr.ident.name, false, etype);
