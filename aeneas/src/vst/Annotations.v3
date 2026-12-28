@@ -1,0 +1,494 @@
+// Copyright 2026 Virgil authors. All rights reserved.
+// See LICENSE for details of Apache 2.0 license.
+
+// The annotation types that the compiler itself interprets. They are declared in Virgil source that
+// is parsed and verified like a user file, and registered before any user file.
+class BuiltinAnnotations(file: VstFile) {
+	def root = BuiltinAnnotationSource.addRoot(file);			// the type of any annotation
+	def target = BuiltinAnnotationSource.find(file, "@target");		// restricts what an annotation type can be attached to
+	def repeatable = BuiltinAnnotationSource.find(file, "@repeatable");	// allows an annotation type to be applied more than once
+	def required = BuiltinAnnotationSource.find(file, "@required");		// an annotation field that must be given a value
+}
+
+component BuiltinAnnotationSource {
+	def FILE_NAME = "<builtin>";
+	def ROOT_NAME = "@";		// no user declaration can have this name
+	// The cases of TargetKind have the names of the corresponding cases of VSTKind.
+	def LINES = [
+		"enum TargetKind {",
+		"  File, AnnotationType, AnnotationField,",
+		"  Class, Component, Variant, Enum, VariantCase, EnumCase,",
+		"  Field, Method, Constructor, Parameter, Formal, Local,",
+		"  TypeUse, Block, Expression,",
+		"  Layout, LayoutField, Packing, PackingParam,",
+		"  Alias, Export, AnnotationArg",
+		"}",
+		"@target[TargetKind.AnnotationType] @repeatable",
+		"type @target[@required value: TargetKind.set];",
+		"@target[TargetKind.AnnotationType]",
+		"type @repeatable;",
+		"@target[TargetKind.AnnotationField]",
+		"type @required;"
+	];
+
+	def parse(ERROR: ErrorGen, typeCache: TypeCache) -> BuiltinAnnotations {
+		var buf = StringBuilder.new();
+		for (line in LINES) buf.puts(line).ln();
+		return BuiltinAnnotations.new(Parser.parseFile(FILE_NAME, buf.toString(), ERROR, typeCache));
+	}
+	// Add "type @ { case _; }", which all annotation types extend. It has no "name" or "tag" member like
+	// other variants, because those would conflict with annotation parameters of the same name.
+	def addRoot(file: VstFile) -> VstClass {
+		var name = VstIdent<TypeParamType>.new(Token.new(FILE_NAME, ROOT_NAME, 0, 0), 0, null);
+		var desugar = VariantDesugaring.new(false, name, null, null);
+		var c = desugar.synthesizeVariantCaseMember(VstIdent<void>.new(Token.new(FILE_NAME, "_", 0, 0), 0, null), null, null);
+		var root = desugar.synthesizeTopLevelClass(List.new(c, null));
+		file.classes.put(root);
+		file.classes.put(c.decl);
+		return root;
+	}
+	def find(file: VstFile, name: string) -> VstAnnotationDecl {
+		for (i < file.annotationDecls.length) {
+			var decl = file.annotationDecls[i];
+			if (Strings.equal(decl.name(), name)) return decl;
+		}
+		return V3.fail1("missing built-in annotation %s", name);
+	}
+}
+
+// Checks the arguments of annotations, and the defaults of the parameters of annotation types and aliases.
+// Arguments are matched to parameters when an annotation is resolved, but can only be type checked after
+// everything that they can refer to, so resolved annotations wait in a queue until the end of verification.
+class AnnotationChecker(verifier: Verifier) {
+	private def queue = Vector<(Annotation, VstCompoundVerifier, VstAnnotationAlias)>.new();
+	private def ERROR = verifier.ERROR;
+
+	// {alias} is the alias whose expansion {ann} is in, if any.
+	def add(ann: Annotation, cv: VstCompoundVerifier, alias: VstAnnotationAlias) {
+		queue.put(ann, cv, alias);
+	}
+	def check() {
+		var vst = verifier.prog.vst;
+		for (i < vst.annotationDecls.length) {
+			var decl = vst.annotationDecls[i];
+			checkDefaults(decl.getParams(), decl.declClass.verifier);
+		}
+		for (i < vst.annotationAliases.length) {
+			var alias = vst.annotationAliases[i];
+			checkDefaults(alias.getParams(), alias.verifier);
+		}
+		// checking an argument can add to the queue, e.g. for "@a[@b (1)]"
+		for (i = 0; i < queue.length && ERROR.notTooMany; i++) checkArgs(queue[i]);
+	}
+	// Evaluate all annotations, once they and everything that they refer to are known to be correct.
+	def evaluate(evaluator: AnnotationEvaluator) {
+		var vst = verifier.prog.vst;
+		for (i < vst.annotationDecls.length) evalDefaults(vst.annotationDecls[i].getParams(), evaluator);
+		for (i < vst.annotationAliases.length) evalDefaults(vst.annotationAliases[i].getParams(), evaluator);
+		for (i = 0; i < queue.length && ERROR.notTooMany; i++) {
+			var ann = queue[i].0;
+			if (queue[i].2 != null) continue;	// in an alias's expansion, which is copied at its uses
+			if (ann.alias == null) evaluator.eval(ann);
+			else for (e in ann.expanded) evaluator.eval(e);
+		}
+	}
+	private def evalDefaults(params: List<ParamDecl>, evaluator: AnnotationEvaluator) {
+		for (l = params; l != null; l = l.tail) evaluator.checkDefault(l.head);
+	}
+	private def checkDefaults(params: List<ParamDecl>, cv: VstCompoundVerifier) {
+		for (l = params; l != null; l = l.tail) {
+			if (l.head.init != null) checkValue(l.head, l.head.init, cv, null);	// defaults cannot refer to parameters
+		}
+	}
+	private def checkArgs(ann: Annotation, cv: VstCompoundVerifier, alias: VstAnnotationAlias) {
+		var params = Lists.toArray(ann.getParams());
+		for (i < params.length) {
+			var p = params[i], arg = ann.boundArgs[i];
+			if (arg != null) {
+				checkValue(p, arg, cv, alias);
+			} else if (!ann.invalidArgs && isRequired(p) && !p.isAnnotation()) {	// "@p" is checked in {bindArgs}
+				cv.MissingAnnotationArg(ann, p);
+			}
+		}
+	}
+	private def isRequired(param: ParamDecl) -> bool {
+		var builtins = verifier.prog.vst.builtins;
+		if (builtins == null || param.annotations == null) return false;
+		for (l = param.annotations.list; l != null; l = l.tail) {
+			if (l.head.binding == builtins.required) return true;
+			if (l.head.expanded == null) continue;
+			for (e in l.head.expanded) if (e.binding == builtins.required) return true;
+		}
+		return false;
+	}
+	// Check {value}, an argument or default for {param}.
+	private def checkValue(param: ParamDecl, value: Expr, cv: VstCompoundVerifier, alias: VstAnnotationAlias) {
+		if (param.isAnnotation()) {
+			if (AnnotationExpr.?(value)) checkAnnotationType(param, AnnotationExpr.!(value).ann, cv);
+			return;		// otherwise, an error was already reported
+		}
+		if (param.vtype == null) return;
+		var typeCon = param.vtype.typeCon;
+		if (typeCon.kind == Kind.VOID && typeCon.arity < 0) return;	// unresolved type, already reported
+		// check the form first, because type checking e.g. a function expression has side effects
+		if (!checkConstant(value, cv)) return;
+		var numErrors = ERROR.numErrors, prev = cv.aliasScope;
+		cv.aliasScope = alias;
+		AnnotationArgChecker.new(ERROR, cv, alias).typeCheckExpr(value, param.vtype, "annotation argument");
+		cv.aliasScope = prev;
+		if (ERROR.numErrors == numErrors) checkConstant(value, cv);	// now that the names in it are bound
+	}
+	// If {param} is declared with an annotation type, check that {ann} has that type.
+	private def checkAnnotationType(param: ParamDecl, ann: Annotation, cv: VstCompoundVerifier) {
+		var expected = param.getAnnotationType();
+		if (expected == null) return;
+		var a = ann;
+		if (a.alias != null) {
+			if (a.expanded == null || a.expanded.length != 1) return;	// already reported
+			a = a.expanded[0];
+		}
+		var actual = a.binding;
+		if (a.param != null) {
+			actual = a.param.getAnnotationType();
+			if (actual == null) {
+				cv.errAtRange(ann.range()).set("AnnotationError", Strings.format3(
+					"parameter \"%s\" must be of type \"%s\", but \"%s\" has no declared type",
+					param.name(), expected.name(), a.param.name()));
+				return;
+			}
+		}
+		if (actual == null || actual == expected) return;
+		cv.errAtRange(ann.range()).set("AnnotationError", Strings.format3("parameter \"%s\" must be of type \"%s\", not \"%s\"",
+			param.name(), expected.name(), actual.name()));
+	}
+	private def checkConstant(value: Expr, cv: VstCompoundVerifier) -> bool {
+		var e = findNonConstant(value);
+		if (e == null) return true;
+		var msg = "annotation argument must be a constant expression";
+		if (VarExpr.?(e)) match (VarExpr.!(e).varbind) {
+			ComponentField(f) => {
+				msg = if(f.writability != Writability.READ_ONLY,
+					"annotation argument must be a constant expression, but \"%s\" is a variable",
+					"annotation argument must be a constant expression, but \"%s\" is not initialized with one");
+				msg = Strings.format1(msg, f.name());
+			}
+			_ => ;
+		}
+		cv.errAtRange(e.range()).set("AnnotationError", msg);
+		return false;
+	}
+	// Find a subexpression that keeps {e} from being a constant expression, or null if there is none.
+	// Names that are not bound yet, or could not be, are assumed to be constants.
+	private def findNonConstant(e: Expr) -> Expr {
+		match (e) {
+			null => return null;
+			x: Literal => return null;
+			x: StringExpr => return null;
+			x: AnnotationExpr => return null;	// its arguments are checked separately
+			x: AnnotatedExpr => return findNonConstant(x.expr);
+			x: TupleExpr => return findNonConstantIn(x.exprs);
+			x: ArrayExpr => return findNonConstantIn(x.exprs);
+			x: IfExpr => return findNonConstantIn(x.exprs);
+			x: NotExpr => return findNonConstant(x.expr);
+			x: NegExpr => return findNonConstant(x.expr);
+			x: BitwiseNegExpr => return findNonConstant(x.expr);
+			x: BinOpExpr => {
+				var l = findNonConstant(x.left);
+				return if(l != null, l, findNonConstant(x.right));
+			}
+			x: VarExpr => match (x.varbind) {
+				None, Const, EnumConst, AnnotationParam => return null;
+				Local(decl) => return if(ParamDecl.?(decl) && ParamDecl.!(decl).ofAlias, null, e);
+				ComponentField(f) => return if(isConstantField(f), null, e);
+				_ => return e;
+			}
+			_ => return e;
+		}
+	}
+	private def findNonConstantIn(exprs: VstList<Expr>) -> Expr {
+		for (l = exprs.list; l != null; l = l.tail) {
+			var e = findNonConstant(l.head);
+			if (e != null) return e;
+		}
+		return null;
+	}
+	private def isConstantField(f: VstField) -> bool {
+		if (f.constness == Constness.Unknown) {
+			f.constness = Constness.NotConstant;	// if the initializer refers back to {f}
+			if (f.writability == Writability.READ_ONLY && f.init != null && findNonConstant(f.init) == null) {
+				f.constness = Constness.Constant;
+			}
+		}
+		return f.constness == Constness.Constant;
+	}
+}
+// Type checks an annotation's argument. It can refer to top-level declarations, and to the parameters of
+// {alias} if it is in an alias's expansion, but not to anything else that is in scope where it is written.
+class AnnotationArgChecker extends TypeChecker {
+	new(ERROR: ErrorGen, cv: VstCompoundVerifier, alias: VstAnnotationAlias) super(ERROR, cv.file) {
+		var env = VarEnvironment.new();
+		methodEnv = MethodEnv.new(null, null, null, null, cv, env);
+		methodEnv.typeEnv = cv.file.typeEnv;
+		if (alias == null) return;
+		for (l = alias.getParams(); l != null; l = l.tail) {
+			if (!l.head.isAnnotation()) env.bindVar(l.head.name(), l.head);
+		}
+	}
+	def visitAnnotationExpr(expr: AnnotationExpr, outerType: Type) -> Type {
+		var msg = if(outerType == null, "an annotation cannot be used here",
+			Strings.format1("an annotation cannot be a value of type %q", outerType.render));
+		errAtRange(expr.range()).set("AnnotationError", msg);
+		return if(outerType == null, getErrorType(), outerType);	// avoids a second error
+	}
+	// "@p.v", where "@p" is a parameter of the enclosing alias
+	def lookupAnnotationMember(expr: VarExpr, ann: Annotation) -> VarBinding {
+		if (ann.param == null) return UnsupportedQuery(ann);
+		var token = expr.ident.name, decl = ann.param.getAnnotationType();
+		if (decl == null) {
+			errAtToken(token).set("AnnotationError", Strings.format2("cannot read \"%s\" of \"%s\", which has no declared type",
+				token.image, ann.param.name()));
+			return VarBinding.None;
+		}
+		for (l = decl.getParams(); l != null; l = l.tail) {
+			var p = l.head;
+			if (!Strings.equal(p.name(), token.image)) continue;
+			if (!p.isAnnotation()) return expr.bind(null, VarBinding.AnnotationParam(p), p.vtype);
+			errAtToken(token).set("AnnotationError", "reading an annotation from another annotation is not supported yet");
+			return VarBinding.None;
+		}
+		errAtToken(token).UnresolvedMember(token, true, decl.getDeclaredType());
+		return VarBinding.None;
+	}
+}
+
+// Computes the values of annotations. The value of an annotation is an instance of the class synthesized for its
+// type. {AnnotationChecker} has made sure that every argument is a constant expression of the right type, so it is
+// evaluated by generating SSA code for it and running that in the interpreter, like any other Virgil code.
+class AnnotationEvaluator(compiler: Compiler, prog: Program) {
+	private def interpreter = SsaInterpreter.new(prog, null);	// there are no calls, so never generates code
+	private def rootType = prog.vst.builtins.root.getDeclaredType();
+	private def method = AnnotationEvaluators.newMethod(prog.vst.builtins.root);
+	private def arrays = HashMap<Record, Record>.new(AnnotationEvaluators.hashArray, AnnotationEvaluators.equalArrays);
+	private def reported = Vector<Source>.new();
+
+	// Set the value of {ann}, or report why it has none.
+	def eval(ann: Annotation) {
+		match (evalAnnotation(ann, ann.use)) {
+			x: Exception => report(x);
+			x: Record => ann.value = x;
+		}
+	}
+	// Report an error in the default for {param}, even if it is never used.
+	def checkDefault(param: ParamDecl) {
+		var r = evalDefault(param);
+		if (Exception.?(r)) report(Exception.!(r));
+	}
+	// Evaluate {ann}. {use} is the alias use that gives values to the parameters it refers to, or null if
+	// {ann} is not in an expansion.
+	private def evalAnnotation(ann: Annotation, use: Annotation) -> Result {
+		var t = findAnnotation(ann, use);
+		if (t.2 != null) return t.2;
+		ann = t.0;
+		if (ann.value != null) return ann.value;
+		var r = prog.newRecord(ann.binding.getDeclaredType(), ann.boundArgs.length), i = 0;
+		for (l = ann.getParams(); l != null; l = l.tail) {
+			match (evalArg(l.head, ann, t.1)) {
+				x: Exception => return x;
+				x: Val => r.values[i] = x;
+				null => ;	// zero
+			}
+			i++;
+		}
+		return r;
+	}
+	// Find the annotation that {ann} stands for, which is not an alias or a parameter, and the alias use for the
+	// parameters it refers to. Returns an exception if that depends on a default that is defined in terms of itself.
+	private def findAnnotation(ann: Annotation, use: Annotation) -> (Annotation, Annotation, Exception) {
+		if (ann.param != null) {
+			var arg = getArg(ann.param, use);
+			if (arg != null) return findAnnotation(AnnotationExpr.!(arg).ann, use.use);
+			var p = ann.param, init = AnnotationExpr.!(p.init).ann;
+			if (p.defaultState == InitState.Running) return (null, null, cyclicDefault(p));
+			var prev = p.defaultState;
+			p.defaultState = InitState.Running;
+			var t = findAnnotation(init, null);
+			p.defaultState = prev;
+			return t;
+		}
+		if (ann.alias == null) return (ann, use, null);
+		// an alias used as a value stands for one annotation
+		return findAnnotation(ann.alias.expansion.list.head, ann.copyFor(use, ann.target));
+	}
+	// The argument for {param} in {ann}, or null if it is defaulted.
+	private def getArg(param: ParamDecl, ann: Annotation) -> Expr {
+		var i = 0;
+		for (l = ann.getParams(); l.head != param; l = l.tail) i++;
+		return ann.boundArgs[i];
+	}
+	// Evaluate the argument for {param} in {ann}, which refers to the parameters of {use}.
+	private def evalArg(param: ParamDecl, ann: Annotation, use: Annotation) -> Result {
+		var arg = getArg(param, ann);
+		return if(arg != null, evalExpr(arg, use), evalDefault(param));
+	}
+	private def evalDefault(param: ParamDecl) -> Result {
+		if (param.init == null) return prog.getDefaultValue(param.vtype);
+		match (param.defaultState) {
+			Uninit => {
+				param.defaultState = InitState.Running;
+				param.defaultValue = evalExpr(param.init, null);	// cannot refer to parameters
+				param.defaultState = InitState.Done;
+			}
+			Running => return cyclicDefault(param);
+			Done => ;
+		}
+		return param.defaultValue;
+	}
+	private def cyclicDefault(param: ParamDecl) -> Exception {
+		var msg = Strings.format1("the default for parameter \"%s\" is defined in terms of itself", param.name());
+		var range = param.init.range();
+		return Exception.new(msg, null, List.new(Source.new(method, range.beginLine, range.beginColumn, null, range), null));
+	}
+	// Evaluate {e}, which refers to the parameters of {use}.
+	def evalExpr(e: Expr, use: Annotation) -> Result {
+		if (AnnotationExpr.?(e)) return evalAnnotation(AnnotationExpr.!(e).ann, use);
+		var m = IrMethod.new(rootType, null, Signature.new(null, [rootType], [e.effectiveType()]));
+		m.source = method;
+		var spec = IrSpec.new(rootType, [rootType], m);
+		var gen = AnnotationArgSsaGen.new(this, use, SsaContext.new(compiler, prog).enterSpec(spec));
+		m.ssa = gen.generateExpr(e);
+		return interpreter.invoke(Closure.new(null, spec), []);
+	}
+	def evalField(f: VstField) -> Result {
+		if (f.constness == Constness.Evaluated) return f.constValue;
+		f.constValue = evalExpr(f.init, null);
+		f.constness = Constness.Evaluated;
+		return f.constValue;
+	}
+	// Evaluate "@p.v", where {param} is @p's parameter "v".
+	def evalAnnotationParam(ann: Annotation, param: ParamDecl, use: Annotation) -> Result {
+		var t = findAnnotation(ann, use);
+		return if(t.2 != null, t.2, evalArg(param, t.0, t.1));
+	}
+	def evalAliasParam(param: ParamDecl, use: Annotation) -> Result {
+		return evalArg(param, use, use.use);
+	}
+	// Arrays, including strings, are compared by reference, so equal ones in annotations must share one record.
+	def shareArray(r: Record) -> Record {
+		if (r == null) return null;
+		if (!arrays.has(r)) arrays[r] = r;
+		return arrays[r];
+	}
+	private def report(ex: Exception) {
+		var source = ex.trace.head, range = source.range;
+		// an annotation that is an argument is also evaluated by itself, and defaults and fields can be used many times
+		for (i < reported.length) if (AnnotationEvaluators.sameSource(reported[i], source)) return;
+		reported.put(source);
+		var line: string;
+		for (f in prog.vst.files) if (Strings.equal(f.fileName, range.fileName)) line = f.extractLine(range.beginLine);
+		var err = SourceCodeError.new(range, line);
+		prog.ERROR.addErrorObj(err);
+		var buf = StringBuilder.new().put1("cannot evaluate annotation argument: %s", ex.error);
+		for (use = AnnotationEvaluators.useOf(source); use != null; use = use.use) {
+			buf.put2("\n\tin %s [%s @ ", use.name.image, use.at.fileName).put2("%d:%d]", use.at.beginLine, use.at.beginColumn);
+		}
+		err.set("AnnotationError", buf.toString());
+	}
+}
+private component AnnotationEvaluators {
+	// The method that generated code is said to be in.
+	def newMethod(root: VstClass) -> VstMethod {
+		var func = VstFunc.new(VstList<ParamDecl>.new(root.token.range(), null), ReturnType.Void, null);
+		var m = VstMethod.new(false, root.token, null, func);
+		m.receiver = root;
+		func.thisParam = ParamDecl.new(root.token, null);
+		func.thisParam.vtype = root.getDeclaredType();
+		func.thisParam.ssa = VstSsaVar.new();
+		func.numParams = 1;
+		return m;
+	}
+	def hashArray(r: Record) -> int {
+		return Arrays.hash(r.rtype.hash, r.values, Values.hash);
+	}
+	def equalArrays(a: Record, b: Record) -> bool {
+		return a.rtype == b.rtype && a.values.length == b.values.length && Values.deepIdentical(a.values, b.values);
+	}
+	def useOf(source: Source) -> Annotation {
+		return if(AnnotationArgSource.?(source), AnnotationArgSource.!(source).use);
+	}
+	def sameSource(a: Source, b: Source) -> bool {
+		if (!samePoint(a.range, b.range)) return false;
+		var x = useOf(a), y = useOf(b);
+		while (x != null && y != null) {
+			if (!samePoint(x.at, y.at)) return false;
+			x = x.use;
+			y = y.use;
+		}
+		return x == y;
+	}
+	def samePoint(a: FilePoint, b: FilePoint) -> bool {
+		return a.beginLine == b.beginLine && a.beginColumn == b.beginColumn && Strings.equal(a.fileName, b.fileName);
+	}
+}
+
+// The position of an expression in the expansion of an alias, for the alias use {use}.
+class AnnotationArgSource extends Source {
+	def use: Annotation;
+	new(source: Source, use) super(source.mdecl, source.line, source.column, source.tail, source.range) { }
+}
+
+// Generates code for an annotation's argument. What it refers to is evaluated here, and becomes a constant.
+class AnnotationArgSsaGen extends VstSsaGen {
+	def evaluator: AnnotationEvaluator;
+	def use: Annotation;		// gives values to alias parameters
+
+	new(evaluator, use, context: SsaContext) super(context, context.prog.opBuilder) { }
+	def generateExpr(e: Expr) -> SsaGraph {
+		var env = VstSsaEnv.new(0, this, null, graph.startBlock);
+		env.addReturn([env.genExpr(e)]);
+		return graph;
+	}
+	def exprSource(e: Expr) -> Source {
+		var point = e.point(), source = Source.new(meth, point.beginLine, point.beginColumn, null, e.range());
+		// without parameters, an error does not depend on where the alias is used
+		return if(use == null || use.getParams() == null, source, AnnotationArgSource.new(source, use));
+	}
+	def visitVar(expr: VarExpr, env: VstSsaEnv) -> SsaInstr {
+		match (expr.varbind) {
+			// do not initialize the component, which can have side effects
+			ComponentField(member) => return addResult(member.init.effectiveType(), evaluator.evalField(member), env);
+			Local(decl) => return addResult(decl.vtype, evaluator.evalAliasParam(ParamDecl.!(decl), use), env);
+			AnnotationParam(param) => {
+				var ann = AnnotationExpr.!(expr.expr).ann;
+				return addResult(param.vtype, evaluator.evalAnnotationParam(ann, param, use), env);
+			}
+			Const(val, vtype) => return addResult(vtype, val, env);
+			_ => return genVarRead(genReceiver(expr.receiver, env), expr.varbind, env.at(exprSource(expr)));
+		}
+	}
+	def visitString(expr: StringExpr, env: VstSsaEnv) -> SsaInstr {
+		return addResult(V3.stringType, Byte.boxString(expr.array, context.prog), env);
+	}
+	def visitArray(expr: ArrayExpr, env: VstSsaEnv) -> SsaInstr {
+		var exprs = expr.exprs.asArray(), r = context.prog.newRecord(expr.exactType, exprs.length);
+		for (i < exprs.length) {
+			match (evaluator.evalExpr(exprs[i], use)) {
+				x: Exception => return addResult(expr.exactType, x, env);
+				x: Val => r.values[i] = x;
+				null => ;	// zero
+			}
+		}
+		return addResult(expr.exactType, r, env);
+	}
+	// If there is an exception, it only matters if this code is reached, e.g. not in "if(x != 0, 1 / x)".
+	private def addResult(t: Type, result: Result, env: VstSsaEnv) -> SsaInstr {
+		match (result) {
+			x: Exception => {
+				env.addThrow(x.trace.head, x.error);
+				return env.unreachable(t);
+			}
+			x: Record => return env.addVal(t, if(V3.isArray(x.rtype), evaluator.shareArray(x), x));
+			x: Val => return env.addVal(t, x);
+			_ => return env.addVal(t, null);
+		}
+	}
+}
