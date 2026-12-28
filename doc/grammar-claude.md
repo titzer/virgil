@@ -309,8 +309,8 @@ MemberRef ::= ... | AnnotationName                      // annotation query, e.g
 
 An annotation parameter named `@p` has an annotation as its value, optionally of a given annotation type
 (`@p: @b`), and `@p*` has a list of them. In an `AnnParam`, the last annotation is the parameter's name unless
-an `id` follows it: `[@required @p]` declares `@p`. An element of a list is written `(@p)[0]`, because `@p[0]`
-is an annotation with an argument.
+an `id` follows it: `[@required @p]` declares `@p`. An element of a list is written `@p[0]`, which parses as
+an annotation with an argument.
 
 Annotations are only parsed for now. They are not checked, and have no effect. The exceptions are
 annotation queries, and annotations used as values outside of an annotation: these parse, but are then
