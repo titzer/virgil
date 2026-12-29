@@ -236,7 +236,7 @@ class AnnotationChecker(verifier: Verifier) {
 				return if(l != null, l, findNonConstant(x.right));
 			}
 			x: VarExpr => match (x.varbind) {
-				None, Const, EnumConst, AnnotationParam => return null;
+				None, Const, EnumConst, AnnotationParam, AnnotationQuery => return null;
 				Local(decl) => return if(ParamDecl.?(decl) && ParamDecl.!(decl).ofAlias, null, e);
 				ComponentField(f) => return if(isConstantField(f), null, e);
 				_ => return e;
@@ -265,6 +265,7 @@ class AnnotationChecker(verifier: Verifier) {
 // {alias} if it is in an alias's expansion, but not to anything else that is in scope where it is written.
 class AnnotationArgChecker extends TypeChecker {
 	new(ERROR: ErrorGen, cv: VstCompoundVerifier, alias: VstAnnotationAlias) super(ERROR, cv.file) {
+		inAnnotation = true;
 		var env = VarEnvironment.new();
 		methodEnv = MethodEnv.new(null, null, null, null, cv, env);
 		methodEnv.typeEnv = cv.file.typeEnv;
@@ -294,15 +295,67 @@ class AnnotationArgChecker extends TypeChecker {
 				token.image, ann.param.name()));
 			return VarBinding.None;
 		}
-		for (l = decl.getParams(); l != null; l = l.tail) {
-			var p = l.head;
-			if (!Strings.equal(p.name(), token.image)) continue;
-			if (!p.isAnnotation()) return expr.bind(null, VarBinding.AnnotationParam(p), p.vtype);
+		var p = lookupParam(token, decl);
+		return if(p == null, VarBinding.None, expr.bind(null, VarBinding.AnnotationParam(p), p.vtype));
+	}
+	// Find the parameter {token} of {decl}, whose value is being read, or report an error.
+	private def lookupParam(token: Token, decl: VstAnnotationDecl) -> ParamDecl {
+		var p = decl.findParam(token.image);
+		if (p == null) {
+			errAtToken(token).UnresolvedMember(token, true, decl.getDeclaredType());
+		} else if (p.isAnnotation()) {
 			errAtToken(token).set("AnnotationError", "reading an annotation from another annotation is not supported yet");
+			return null;
+		}
+		return p;
+	}
+	// "C.@a.v" or "C.@a.?", where "@a" is attached to the declaration of the type "C"
+	def lookupQuery(expr: VarExpr) -> VarBinding {
+		var query = if(expr.isQuery(), expr, VarExpr.!(expr.expr)), ann = query.expr.asAnnotation();
+		if (ann != null) return lookupAnnotationMember(query, ann);	// "@p.@a"
+		if (!VarExpr.?(query.expr)) return NotQueryable(query);
+		var decl: Decl;
+		match (lookupBinding(VarExpr.!(query.expr), null)) {
+			None => return VarBinding.None;
+			Void => ;
+			Type(t) => decl = declOf(t);
+			VariantCase(receiver, member) => decl = member.decl;
+			LayoutDecl(d) => decl = d;
+			_ => return NotQueryable(query);
+		}
+		var binding = lookupAnnotationType(query.ident.name);
+		if (binding == null) return VarBinding.None;
+		if (query == expr) {
+			errAtRange(expr.range()).set("AnnotationError", "using the annotation given by a query is not supported yet");
 			return VarBinding.None;
 		}
-		errAtToken(token).UnresolvedMember(token, true, decl.getDeclaredType());
+		var token = expr.ident.name;
+		if (Strings.equal(token.image, "?")) return expr.bind(null, VarBinding.AnnotationQuery(decl, binding, null), Bool.TYPE);
+		var p = lookupParam(token, binding);
+		return if(p == null, VarBinding.None, expr.bind(null, VarBinding.AnnotationQuery(decl, binding, p), p.vtype));
+	}
+	private def NotQueryable(query: VarExpr) -> VarBinding {
+		errAtRange(FileRanges.ofExpr(query.expr)).set("AnnotationError", "only the annotations of a type can be queried so far");
 		return VarBinding.None;
+	}
+	// The declaration of {t}, or null if it has none, e.g. "int" or "Array<C>".
+	private def declOf(t: Type) -> Decl {
+		match (t) {
+			x: ClassType => return x.classDecl;
+			x: EnumType => return x.enumDecl;
+			x: ComponentType => return x.componentDecl;
+			_ => return null;
+		}
+	}
+	// Find the annotation type {name}, or report an error.
+	private def lookupAnnotationType(name: Token) -> VstAnnotationDecl {
+		match (methodEnv.typeEnv.lookup(name.image)) {
+			x: V3Annotation_TypeCon => return x.annotationDecl;
+			x: V3AnnotationAlias_TypeCon => errAtToken(name).set("AnnotationError",
+				Strings.format1("a query must name an annotation type, but \"%s\" is an alias", name.image));
+			_ => errAtToken(name).UnresolvedIdentifier(name);
+		}
+		return null;
 	}
 }
 
@@ -315,6 +368,9 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	private def method = AnnotationEvaluators.newMethod(prog.vst.builtins.root);
 	private def arrays = HashMap<Record, Record>.new(AnnotationEvaluators.hashArray, AnnotationEvaluators.equalArrays);
 	private def reported = Vector<Source>.new();
+	// for each query: is there such an annotation, and if so, the value read from it
+	private def queries = HashMap<VarBinding, (bool, Result)>.new(AnnotationEvaluators.hashQuery, VarBinding.==);
+	private def running = Vector<VarBinding>.new();		// queries being evaluated, for detecting cycles
 
 	// Set the value of {ann}, or report why it has none.
 	def eval(ann: Annotation) {
@@ -441,11 +497,13 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 			if (param.isAnnotationList()) return shareArray(prog.newRecord(param.vtype, 0));
 			return prog.getDefaultValue(param.vtype);
 		}
-		match (param.defaultState) {
+		var prev = param.defaultState;
+		match (prev) {
 			Uninit => {
 				param.defaultState = InitState.Running;
 				param.defaultValue = evalValue(param, param.init, null);	// cannot refer to parameters
-				param.defaultState = InitState.Done;
+				// an exception can be due to a cycle that does not matter when starting elsewhere
+				param.defaultState = if(Exception.?(param.defaultValue), prev, InitState.Done);
 			}
 			Running => return cyclicDefault(param);
 			Done => ;
@@ -500,6 +558,50 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		var vec = Vector<(Annotation, Annotation)>.new(), ex = addParam(param, use, vec);
 		return if(ex != null, ex, Int.box(vec.length));
 	}
+	// Evaluate {expr}, a query that was bound to {q}, e.g. "C.@a.v".
+	def evalQuery(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> Result {
+		var r: (bool, Result);
+		if (queries.has(q)) {
+			r = queries[q];
+		} else {
+			for (i < running.length) if (running[i] == q) return newException(expr.range(), use, "the value of this query depends on itself");
+			running.put(q);
+			r = runQuery(expr, q, use);
+			running.resize(running.length - 1);
+			// an exception can be due to a cycle that does not matter when starting elsewhere
+			if (!Exception.?(r.1)) queries[q] = r;
+		}
+		if (Exception.?(r.1)) return r.1;
+		if (q.param == null) return Bool.box(r.0);
+		if (r.0) return r.1;
+		var query = VarExpr.!(expr.expr), name = VarExpr.!(query.expr).ident.name.image;
+		return newException(expr.range(), use, Strings.format2("\"%s\" has no annotation \"%s\"", name, q.binding.name()));
+	}
+	private def runQuery(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> (bool, Result) {
+		var vec = Vector<(Annotation, Annotation)>.new(), ex = findAttached(q.decl, q.binding, vec);
+		if (ex != null) return (false, ex);
+		if (vec.length == 0 || q.param == null) return (vec.length > 0, null);
+		var metas = Vector<(Annotation, Annotation)>.new();
+		ex = findAttached(q.binding, prog.vst.builtins.repeatable, metas);
+		if (ex == null && metas.length > 0) {
+			ex = newException(expr.range(), use, Strings.format1("reading \"%s\", which is @repeatable, is not supported yet", q.binding.name()));
+		}
+		if (ex != null) return (false, ex);
+		return (true, evalArg(q.param, vec[0].0, vec[0].1));	// if there are more, {AnnotationTargetChecker} reports it
+	}
+	// Add the annotations of type {binding} that are attached to {decl} to {vec}, each with the alias use for the
+	// parameters it refers to.
+	private def findAttached(decl: Decl, binding: VstAnnotationDecl, vec: Vector<(Annotation, Annotation)>) -> Exception {
+		if (decl == null || decl.annotations == null) return null;
+		for (l = decl.annotations.list; l != null; l = l.tail) {
+			for (e in if(l.head.alias != null, l.head.expanded, [l.head])) {
+				var t = findAnnotation(e, e.use);	// could be "@ps[i]"
+				if (t.2 != null) return t.2;
+				if (t.0.binding == binding) vec.put(t.0, t.1);
+			}
+		}
+		return null;
+	}
 	def evalAliasParam(param: ParamDecl, use: Annotation) -> Result {
 		return evalArg(param, use, use.use);
 	}
@@ -539,6 +641,10 @@ component AnnotationEvaluators {
 	}
 	def equalArrays(a: Record, b: Record) -> bool {
 		return a.rtype == b.rtype && a.values.length == b.values.length && Values.deepIdentical(a.values, b.values);
+	}
+	def hashQuery(q: VarBinding) -> int {
+		var x = VarBinding.AnnotationQuery.!(q), token = if(x.param != null, x.param.token, x.binding.token);
+		return token.beginLine * 31 + token.beginColumn + if(x.decl != null, x.decl.token.beginLine * 1023);
 	}
 	def notSingle(ann: Annotation, count: int) -> string {
 		return Strings.format2("annotation alias \"%s\" used as a value must stand for one annotation, not %d", ann.name.image, count);
@@ -603,6 +709,7 @@ class AnnotationArgSsaGen extends VstSsaGen {
 				if (ann.isList()) return addResult(Int.TYPE, evaluator.evalListLength(param, use), env);
 				return addResult(param.vtype, evaluator.evalAnnotationParam(ann, param, use), env);
 			}
+			x: VarBinding.AnnotationQuery => return addResult(expr.exactType, evaluator.evalQuery(expr, x, use), env);
 			Const(val, vtype) => return addResult(vtype, val, env);
 			_ => return genVarRead(genReceiver(expr.receiver, env), expr.varbind, env.at(exprSource(expr)));
 		}
