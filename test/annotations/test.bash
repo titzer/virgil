@@ -2,7 +2,7 @@
 
 . ../common.bash annotations
 
-V3C_OPTS="$V3C_OPTS -lang:annotations -lang:descriptors -lang:read-only-arrays"
+V3C_OPTS="$V3C_OPTS -lang:annotations -lang:open-types -lang:descriptors -lang:read-only-arrays"
 
 if [ $# -gt 0 ]; then
 	TESTS="$@"

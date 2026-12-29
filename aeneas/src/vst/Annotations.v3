@@ -8,9 +8,20 @@ class BuiltinAnnotations(file: VstFile) {
 	def target = BuiltinAnnotationSource.find(file, "@target");		// restricts what an annotation type can be attached to
 	def repeatable = BuiltinAnnotationSource.find(file, "@repeatable");	// allows an annotation type to be applied more than once
 	def required = BuiltinAnnotationSource.find(file, "@required");		// an annotation field that must be given a value
+	def scoped = BuiltinAnnotationSource.find(file, "@scoped");		// applies to everything inside what it is attached to
+	def inherited = BuiltinAnnotationSource.find(file, "@inherited");	// applies to what extends or overrides what it is attached to
+	def kinds = BuiltinAnnotationSource.targetKinds(file);
 
 	// Is {decl} one of the above?
-	def isMeta(decl: VstAnnotationDecl) -> bool { return decl != null && (decl == target || decl == repeatable || decl == required); }
+	def isMeta(decl: VstAnnotationDecl) -> bool {
+		return decl != null && (decl == target || decl == repeatable || decl == required || decl == scoped || decl == inherited);
+	}
+	// The set of the target kinds that match {kind}.
+	def maskOf(kind: VSTKind) -> long {
+		if (kind == VSTKind.FieldAndFormal) return maskOf(VSTKind.Field) | maskOf(VSTKind.Formal);
+		for (c in kinds.cases) if (Strings.equal(c.name(), kind.name)) return 1L << u6.!(c.tag);
+		return V3.fail1("no target kind for %s", kind.name);
+	}
 	// Is {meta}, one of the above, attached to {decl}, directly or through an alias? This is known before evaluation,
 	// because they cannot be arguments, which an alias could choose from by an index.
 	def isOn(meta: VstAnnotationDecl, decl: Decl) -> bool {
@@ -41,6 +52,10 @@ component BuiltinAnnotationSource {
 		"type @target[@required value: TargetKind.set];",
 		"@target[TargetKind.AnnotationType]",
 		"type @repeatable;",
+		"@target[TargetKind.AnnotationType]",
+		"type @scoped[@default*];",
+		"@target[TargetKind.AnnotationType]",
+		"type @inherited;",
 		"@target[TargetKind.AnnotationField]",
 		"type @required;"
 	];
@@ -93,10 +108,26 @@ class AnnotationChecker(verifier: Verifier) {
 		forDefaults(bindQueries);
 		for (i < numBound) bindArgQueries(queue[i]);
 		forDefaults(checkValue);
+		forAnnotationTypes(checkImplicit);
 		// checking an argument can add to the queue, e.g. for "@a[@b (1)]"
 		for (i = 0; i < queue.length && ERROR.notTooMany; i++) {
 			if (i >= numBound) bindArgQueries(queue[i]);
 			checkArgs(queue[i]);
+		}
+	}
+	private def forAnnotationTypes(f: VstAnnotationDecl -> void) {
+		var decls = verifier.prog.vst.annotationDecls;
+		for (i < decls.length) f(decls[i]);
+	}
+	// It is not clear whether implicit annotations should be added to explicit ones, or replaced by them, if there
+	// can be more than one.
+	private def checkImplicit(decl: VstAnnotationDecl) {
+		var builtins = verifier.prog.vst.builtins;
+		if (builtins == null || !builtins.isOn(builtins.repeatable, decl)) return;
+		for (meta in [builtins.scoped, builtins.inherited]) {
+			if (!builtins.isOn(meta, decl)) continue;
+			decl.declClass.verifier.errAtDecl(decl).set("AnnotationError", Strings.format2(
+				"annotation type \"%s\" cannot be both \"%s\" and \"@repeatable\"", decl.name(), meta.name()));
 		}
 	}
 	// Apply {f} to each parameter that has a default, with the default and the verifier for its scope.
@@ -140,6 +171,7 @@ class AnnotationChecker(verifier: Verifier) {
 		var vst = verifier.prog.vst;
 		for (i < vst.annotationDecls.length) evalDefaults(vst.annotationDecls[i].getParams(), evaluator);
 		for (i < vst.annotationAliases.length) evalDefaults(vst.annotationAliases[i].getParams(), evaluator);
+		forAnnotationTypes(evaluator.checkScopedDefault);
 		for (i = 0; i < queue.length && ERROR.notTooMany; i++) {
 			var ann = queue[i].0;
 			if (queue[i].2 != null) continue;	// in an alias's expansion, which is copied at its uses
@@ -151,7 +183,7 @@ class AnnotationChecker(verifier: Verifier) {
 			}
 		}
 		if (!ERROR.noErrors) return;
-		var targetChecker = AnnotationTargetChecker.new(vst.builtins);
+		var targetChecker = AnnotationTargetChecker.new(vst.builtins, evaluator);
 		for (i = 0; i < attached.length && ERROR.notTooMany; i++) targetChecker.check(attached[i]);
 	}
 	private def evalDefaults(params: List<ParamDecl>, evaluator: AnnotationEvaluator) {
@@ -411,6 +443,10 @@ class AnnotationArgChecker extends TypeChecker {
 			ClassNew(receiver, member, funcType) => decl = member;
 			EnumConst(member) => decl = member;
 			LayoutFieldDecl(member) => decl = member;
+			ObjectMethod(receiver, member, typeArgs) => {
+				if (!isVariantCase(named.expr)) return NotQueryable(query);
+				decl = member;	// "V.P.m"
+			}
 			_ => {
 				decl = findEnumField(named);
 				if (decl == null) return NotQueryable(query);
@@ -419,6 +455,9 @@ class AnnotationArgChecker extends TypeChecker {
 		var binding = lookupAnnotationType(query.ident.name);
 		if (binding == null) return VarBinding.None;
 		return query.bind(null, VarBinding.AnnotationQuery(decl, binding, null), binding.getDeclaredType());
+	}
+	private def isVariantCase(expr: Expr) -> bool {
+		return VarExpr.?(expr) && VarExpr.!(expr).varbind.tag == VarBinding.VariantCase.tag;
 	}
 	private def NotQueryable(query: VarExpr) -> VarBinding {
 		errAtRange(FileRanges.ofExpr(query.expr)).set("AnnotationError", "only a type or a member of a type has annotations that can be queried");
@@ -474,6 +513,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	// for detecting cycles: which of those are being looked for, and which arguments are being evaluated
 	private def finding = Vector<(Decl, VstAnnotationDecl)>.new();
 	private def running = Vector<(ParamDecl, Annotation, Annotation)>.new();
+	private def targets = HashMap<VstAnnotationDecl, long>.new(AnnotationEvaluators.hashDecl, VstAnnotationDecl.==);	// see {getTargets}
 
 	// Set the value of {ann}, or report why it has none.
 	def eval(ann: Annotation) {
@@ -697,10 +737,11 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		AnnotationEvaluators.renderName(query.expr, buf).put1("\" has no annotation \"%s\"", query.ident.name.image);
 		return newException(range, use, buf.toString());
 	}
-	// Find the annotations of type {binding} that are attached to {decl}, each with the alias use for the parameters it
-	// refers to. This is for a query at {range}. The result is always the same, so that {evalArg} can detect cycles.
+	// Find the annotations of type {binding} that {decl} has, which are explicitly attached or implicit, each with the
+	// alias use for the parameters it refers to. {decl} is null for a type without a declaration. This is for a query
+	// at {range}. The result is always the same, so that {evalArg} can detect cycles.
 	private def findAttached(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
-		if (decl == null || decl.annotations == null) return ([], null);
+		if (decl == null) return findWithoutDecl(binding, range, use);
 		var key = (decl, binding);
 		if (found.has(key)) return (found[key], null);
 		for (i < finding.length) {
@@ -708,7 +749,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		}
 		finding.put(key);
 		var vec = Vector<(Annotation, Annotation)>.new(), ex: Exception;
-		for (l = decl.annotations.list; l != null && ex == null; l = l.tail) {
+		for (l = if(decl.annotations != null, decl.annotations.list); l != null && ex == null; l = l.tail) {
 			for (e in if(l.head.alias != null, l.head.expanded, [l.head])) {
 				var known = if(e.query != null, e.getQueried(), e.binding);	// null for "@ps[i]"
 				if (known != null && known != binding) continue;	// could be a cycle that does not matter
@@ -718,9 +759,92 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 				for (i < list.length) if (list[i].0.binding == binding) vec.put(list[i]);
 			}
 		}
+		var result = (vec.extract(), ex);
+		if (ex == null && result.0.length == 0) result = findImplicit(decl, binding, range, use);
 		finding.resize(finding.length - 1);
-		if (ex != null) return (null, ex);	// not remembered, for the same reason as in {evalQuery}
+		if (result.1 == null) found[key] = result.0;	// an exception is not remembered, for the same reason as in {evalQuery}
+		return result;
+	}
+	// Find the implicit annotation of type {binding} that {decl} has, if any, because it has no explicit one. It is that of
+	// the parent of {decl}, or else that of the nearest container of a kind that can have one, or else the default.
+	private def findImplicit(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
+		var builtins = prog.vst.builtins;
+		var inherited = builtins.isOn(builtins.inherited, binding), scoped = builtins.isOn(builtins.scoped, binding);
+		if (!inherited && !scoped) return ([], null);
+		var t = getTargets(binding);
+		if (t.1 != null) return (null, t.1);
+		if ((t.0 & builtins.maskOf(AnnotationScopes.kindOf(decl))) == 0) return ([], null);
+		if (inherited) {
+			var parent = AnnotationScopes.parentOf(decl);
+			if (parent != null) {
+				var r = findAttached(parent, binding, range, use);
+				if (r.1 != null || r.0.length > 0) return r;
+			}
+		}
+		if (!scoped) return ([], null);
+		for (c = AnnotationScopes.containerOf(decl); c != null; c = AnnotationScopes.containerOf(c)) {
+			// if {c} has no explicit annotation, this continues from there, and ends with the default
+			if ((t.0 & builtins.maskOf(AnnotationScopes.kindOf(c))) != 0) return findAttached(c, binding, range, use);
+		}
+		return findDefault(binding, range, use);
+	}
+	// A type without a declaration, e.g. "int", is treated as if it were declared outside of any file.
+	private def findWithoutDecl(binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
+		var builtins = prog.vst.builtins;
+		if (!builtins.isOn(builtins.scoped, binding)) return ([], null);
+		var t = getTargets(binding);
+		if (t.1 != null) return (null, t.1);
+		var types = builtins.maskOf(VSTKind.Class) | builtins.maskOf(VSTKind.Variant) | builtins.maskOf(VSTKind.Enum);
+		return if((t.0 & types) == 0, ([], null), findDefault(binding, range, use));
+	}
+	// Find the default for {binding}, which is @scoped: at most one annotation of that type.
+	private def findDefault(binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
+		var key = (Decl.!(binding), binding);	// not used for anything else, since annotation types cannot be queried
+		if (found.has(key)) return (found[key], null);
+		for (i < finding.length) {
+			if (finding[i] == key) return (null, newException(range, use, "the result of this query depends on itself"));
+		}
+		var scoped = prog.vst.builtins.scoped, t = findAttached(binding, scoped, range, use);
+		if (t.1 != null) return t;
+		if (t.0.length == 0) return ([], null);
+		var ann = t.0[0].0, param = scoped.getParams().head, arg = getArg(param, ann);
+		if (arg == null) return ([], null);
+		finding.put(key);
+		var vec = Vector<(Annotation, Annotation)>.new(), ex = addArg(param, arg, t.0[0].1, vec);
+		finding.resize(finding.length - 1);
+		if (ex == null && vec.length > 1) {
+			ex = newException(FileRanges.ofExpr(arg), t.0[0].1, Strings.format1("\"%s\" cannot have more than one default", binding.name()));
+		}
+		if (ex == null && vec.length == 1 && vec[0].0.binding != binding) {
+			ex = newException(FileRanges.ofExpr(arg), t.0[0].1, Strings.format2("the default for \"%s\" cannot be of type \"%s\"",
+				binding.name(), vec[0].0.binding.name()));
+		}
+		if (ex != null) return (null, ex);
 		return (found[key] = vec.extract(), null);
+	}
+	// Report an error in the default for {binding}, even if it is never used.
+	def checkScopedDefault(binding: VstAnnotationDecl) {
+		var builtins = prog.vst.builtins;
+		if (!builtins.isOn(builtins.scoped, binding)) return;
+		var ex = findDefault(binding, binding.token.range(), null).1;
+		if (ex != null) report(ex);
+	}
+	// The set of target kinds allowed by all the @target annotations on {decl}, or all of them if there are none.
+	def getTargets(decl: VstAnnotationDecl) -> (long, Exception) {
+		if (targets.has(decl)) return (targets[decl], null);
+		var target = prog.vst.builtins.target, t = findAttached(decl, target, decl.token.range(), null);
+		if (t.1 != null) return (-1, t.1);
+		var set = if(t.0.length == 0, -1L);
+		for (e in t.0) {
+			match (evalArg(target.getParams().head, e.0, e.1)) {
+				x: Exception => return (-1, x);
+				x: Box<int> => set |= x.val;
+				x: Box<long> => set |= x.val;
+				_ => ;	// the empty set
+			}
+		}
+		targets[decl] = set;
+		return (set, null);
 	}
 	def evalAliasParam(param: ParamDecl, use: Annotation) -> Result {
 		return evalArg(param, use, use.use);
@@ -744,6 +868,54 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		err.set("AnnotationError", AnnotationEvaluators.renderUses(AnnotationEvaluators.useOf(source), buf).toString());
 	}
 }
+// The declarations that a declaration can get implicit annotations from.
+component AnnotationScopes {
+	// The kind of thing that annotations on {decl}, which is not an annotation type, are attached to.
+	def kindOf(decl: Decl) -> VSTKind {
+		match (decl) {
+			x: VstComponent => return if(x.isFileScope, VSTKind.File, VSTKind.Component);
+			x: VstEnum => return VSTKind.Enum;
+			x: VstLayout => return VSTKind.Layout;
+			x: VstClass => return if(isCase(x), VSTKind.VariantCase, if(x.isVariant(), VSTKind.Variant, VSTKind.Class));
+			x: VstNew => return VSTKind.Constructor;
+			x: VstMethod => return VSTKind.Method;
+			x: VstField => return VSTKind.Field;
+			x: VstEnumCase => return VSTKind.EnumCase;
+			x: VstLayoutField => return VSTKind.LayoutField;
+			x: ParamDecl => return if(x.isField(), VSTKind.FieldAndFormal, VSTKind.Formal);
+		}
+		return VSTKind.None;
+	}
+	// What {decl} is written in, or null if that is a file without annotations.
+	def containerOf(decl: Decl) -> Decl {
+		match (decl) {
+			x: VstClass => return if(isCase(x), superclassOf(x), x.fileScope);
+			x: VstCompound => return x.fileScope;
+			x: VstMember => return x.receiver;
+			x: ParamDecl => return if(x.member != null, x.member.receiver);
+		}
+		return null;
+	}
+	// What {decl} extends or overrides, or for a variant case, the variant. Null if there is no such thing.
+	def parentOf(decl: Decl) -> Decl {
+		match (decl) {
+			x: VstClass => {
+				var p = superclassOf(x);
+				// "type B extends A" is represented as extending A's default case
+				return if(p != null && isCase(p) && !isCase(x), superclassOf(p), p);
+			}
+			x: VstMethod => return x.overridden;
+		}
+		return null;
+	}
+	// A type with parameters, like "type P(x: int);", is its own only case, but unlike others is not synthetic.
+	private def isCase(decl: VstCompound) -> bool { return decl.isVariantCase() && decl.isSynthetic; }
+	private def superclassOf(decl: VstClass) -> VstClass {
+		if (decl.superclass == null) return null;
+		var t = decl.superclass.binding;
+		return if(ClassType.?(t), ClassType.!(t).classDecl);
+	}
+}
 component AnnotationEvaluators {
 	// The method that generated code is said to be in.
 	def newMethod(root: VstClass) -> VstMethod {
@@ -765,6 +937,9 @@ component AnnotationEvaluators {
 	def hashQuery(q: VarBinding) -> int {
 		var x = VarBinding.AnnotationQuery.!(q), token = if(x.param != null, x.param.token, x.binding.token);
 		return token.beginLine * 31 + token.beginColumn + if(x.decl != null, x.decl.token.beginLine * 1023);
+	}
+	def hashDecl(decl: VstAnnotationDecl) -> int {
+		return decl.token.beginLine * 31 + decl.token.beginColumn;
 	}
 	def hashAttached(decl: Decl, binding: VstAnnotationDecl) -> int {
 		return decl.token.beginLine * 1023 + decl.token.beginColumn * 31 + binding.token.beginLine;
@@ -878,10 +1053,7 @@ class AnnotationArgSsaGen extends VstSsaGen {
 // Checks that annotations are attached only to the kinds of things that the @target annotations on their types
 // allow, and more than once to the same thing only if their types are @repeatable. Annotations used as values are
 // not attached to anything, so they are not checked.
-class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
-	private def ALL = -1L;
-	private def kinds = BuiltinAnnotationSource.targetKinds(builtins.file);
-
+class AnnotationTargetChecker(builtins: BuiltinAnnotations, evaluator: AnnotationEvaluator) {
 	// Check {anns}, which are all the annotations attached to one thing.
 	def check(anns: List<Annotation>, cv: VstCompoundVerifier) {
 		var seen = Vector<VstAnnotationDecl>.new();
@@ -895,11 +1067,11 @@ class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
 	private def checkAnnotation(ann: Annotation, written: Annotation, seen: Vector<VstAnnotationDecl>, cv: VstCompoundVerifier) {
 		var decl = ann.binding;
 		if (decl == null) return;	// a parameter of an alias, e.g. in "def @w[@p] = @v[@p 1]"; depends on the use of @w
-		var targets = getTargets(decl);
-		if (targets != ALL && (targets & maskOf(ann.target)) == 0) {
+		var targets = evaluator.getTargets(decl).0;	// an exception was already reported
+		if ((targets & builtins.maskOf(ann.target)) == 0) {
 			var buf = describe(ann, written).put1(" cannot be attached to %s", if(ann.target == VSTKind.FieldAndFormal, "Field or Formal", ann.target.name));
 			var sep = ", only to ";
-			for (c in kinds.cases) {
+			for (c in builtins.kinds.cases) {
 				if ((targets & (1L << u6.!(c.tag))) == 0) continue;
 				buf.puts(sep).puts(c.name());
 				sep = ", ";
@@ -908,42 +1080,12 @@ class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
 		}
 		for (i < seen.length) {
 			if (seen[i] != decl) continue;
-			if (findOn(decl, builtins.repeatable).length == 0) {
+			if (!builtins.isOn(builtins.repeatable, decl)) {
 				error(written, describe(ann, written).puts(" is attached more than once, but is not @repeatable"), cv);
 			}
 			return;
 		}
 		seen.put(decl);
-	}
-	// The set of target kinds allowed by all the @target annotations on {decl}, or {ALL} if there are none.
-	private def getTargets(decl: VstAnnotationDecl) -> long {
-		var found = findOn(decl, builtins.target);
-		if (found.length == 0) return ALL;
-		var set = 0L;
-		for (i < found.length) {
-			match (found[i].value.values[0]) {
-				x: Box<int> => set |= x.val;
-				x: Box<long> => set |= x.val;
-				_ => ;	// the empty set
-			}
-		}
-		return set;
-	}
-	// Find the annotations of type {meta} that are attached to {decl}, directly or through an alias.
-	private def findOn(decl: VstAnnotationDecl, meta: VstAnnotationDecl) -> Vector<Annotation> {
-		var vec = Vector<Annotation>.new();
-		if (decl.annotations == null) return vec;
-		for (l = decl.annotations.list; l != null; l = l.tail) {
-			var ann = l.head;
-			if (ann.binding == meta) vec.put(ann);
-			if (ann.expanded != null) for (e in ann.expanded) if (e.binding == meta) vec.put(e);
-		}
-		return vec;
-	}
-	private def maskOf(kind: VSTKind) -> long {
-		if (kind == VSTKind.FieldAndFormal) return maskOf(VSTKind.Field) | maskOf(VSTKind.Formal);
-		for (c in kinds.cases) if (Strings.equal(c.name(), kind.name)) return 1L << u6.!(c.tag);
-		return V3.fail1("no target kind for %s", kind.name);
 	}
 	private def describe(ann: Annotation, written: Annotation) -> StringBuilder {
 		var buf = StringBuilder.new().put1("annotation \"%s\"", ann.name.image);
