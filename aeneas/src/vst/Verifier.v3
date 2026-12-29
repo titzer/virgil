@@ -892,6 +892,13 @@ class VstCompoundVerifier {
 		if (ann.resolved) return;	// e.g. "@a var x, y;" attaches one list to both fields
 		ann.resolved = true;
 		ann.target = target;
+		if (ann.query != null) {	// "C.@a[i]"
+			resolveAnnotationValue(ann.query.expr);
+			ann.index = getIndex(ann, null);
+			resolveAnnotationArgs(ann);
+			if (ann.index != null) verifier.annotationChecker.add(ann, this, aliasScope);
+			return;
+		}
 		ann.param = findAliasParam(ann);
 		if (ann.param == null) resolveAnnotationName(ann, compound.typeEnv);
 		else if (ann.args != null) ann.index = getIndex(ann, ann.param);
@@ -899,10 +906,25 @@ class VstCompoundVerifier {
 		if (ann.alias != null) expandAliasUse(ann);
 		else if (ann.binding != null) bindArgs(ann);
 		if (ann.boundArgs != null || ann.index != null) verifier.annotationChecker.add(ann, this, aliasScope);
+		if (target == VSTKind.Value) checkNotMeta(ann);
+	}
+	// Annotations like "@repeatable" can only be attached, directly or by an alias, so {ann}, a value, cannot be one.
+	private def checkNotMeta(ann: Annotation) {
+		var builtins = verifier.prog.vst.builtins;
+		if (builtins == null) return;
+		for (e in if(ann.expanded != null, ann.expanded, [ann])) {
+			if (!builtins.isMeta(e.binding)) continue;
+			var buf = StringBuilder.new().put1("\"%s\"", e.binding.name());
+			if (ann.alias != null) buf.put1(", from alias \"%s\",", ann.name.image);
+			buf.puts(" can only be attached to a declaration, not used as an argument");
+			errAtRange(ann.range()).set("AnnotationError", buf.toString());
+			return;
+		}
 	}
 	// Get the index in {ann}, a use of {param} with arguments, or report an error if it is not of the form "@ps[i]".
+	// {param} is null for a query, "C.@a[i]".
 	def getIndex(ann: Annotation, param: ParamDecl) -> Expr {
-		if (!param.isAnnotationList()) {
+		if (param != null && !param.isAnnotationList()) {
 			errAtRange(ann.args.range()).set("AnnotationError", Strings.format1("annotation parameter \"%s\" cannot be given arguments", ann.name.image));
 			return null;
 		}
@@ -1029,7 +1051,7 @@ class VstCompoundVerifier {
 			return;		// if there is neither, it is an empty list, or an error is reported elsewhere
 		}
 		var copy = ann.copyFor(use, target);
-		if (ann.alias == null) vec.put(copy);	// for "@ps[i]", {AnnotationEvaluator} chooses the element
+		if (ann.alias == null) vec.put(copy);	// {AnnotationEvaluator} replaces "@ps[i]" and queries
 		else if (ann.boundArgs != null) addExpansion(copy, vec);	// otherwise an error in it was already reported
 	}
 	// If {arg}, for a single annotation, stands for a number of them that was not known until now, check it. They were
@@ -1037,7 +1059,7 @@ class VstCompoundVerifier {
 	private def checkExpandedSingle(arg: Annotation, use: Annotation, before: int, vec: Vector<Annotation>) {
 		if (use == null || !arg.dependsOnLists()) return;	// checked by {AnnotationChecker}
 		var count = vec.length - before;
-		for (i = before; i < vec.length; i++) if (vec[i].isList()) return;	// still not known
+		for (i = before; i < vec.length; i++) if (vec[i].isUnknownCount()) return;	// still not known
 		if (count == 1) return;
 		var buf = StringBuilder.new().puts(AnnotationEvaluators.notSingle(arg, count));
 		errAtToken(arg.name).set("AnnotationError", AnnotationEvaluators.renderUses(use, buf).toString());
@@ -1073,7 +1095,8 @@ class VstCompoundVerifier {
 			errAtRange(ann.range()).set("AnnotationError", buf.toString());
 		}
 	}
-	// Resolve annotations used as values in an argument or default, e.g. "@a", "@outer.@x", "[@a, @b]", "(@ps)[0]".
+	// Resolve annotations used as values in an argument or default, e.g. "@a", "@outer.@x", "[@a, @b]", "(@ps)[0]",
+	// "C.@a[0]".
 	def resolveAnnotationValue(e: Expr) {
 		match (e) {
 			x: AnnotationExpr => resolveAnnotation(x.ann, VSTKind.Value);	// recurses into its own args
@@ -1094,6 +1117,9 @@ class VstCompoundVerifier {
 				}
 			}
 			x: AppExpr => { resolveAnnotationValue(x.func); resolveAnnotationValue(x.args); }
+			x: NotExpr => resolveAnnotationValue(x.expr);
+			x: NegExpr => resolveAnnotationValue(x.expr);
+			x: BitwiseNegExpr => resolveAnnotationValue(x.expr);
 			x: BinOpExpr => { resolveAnnotationValue(x.left); resolveAnnotationValue(x.right); }
 		}
 	}
@@ -2169,7 +2195,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		}
 		// "expr.var" -- a member expression
 		var ofQuery = VarExpr.?(expr.expr) && VarExpr.!(expr.expr).isQuery();
-		if (inAnnotation && (ofQuery || expr.isQuery())) return lookupQuery(expr);
+		if (inAnnotation && (ofQuery || expr.isQuery())) return lookupQuery(expr, outer);
 		var etype: Type, inType: bool;
 		if (VarExpr.?(expr.expr)) {
 			// "var.var" -- a member of another var
@@ -2218,11 +2244,11 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return binding;
 	}
 	// "x.@a", "x.@a.v", or "x.@a.?", inside an annotation
-	def lookupQuery(expr: VarExpr) -> VarBinding { return VarBinding.None; }
+	def lookupQuery(expr: VarExpr, outer: Type) -> VarBinding { return VarBinding.None; }
 	// "@a.name", either a member of the annotation parameter "@a", in a method of an annotation type, or a query
 	def lookupAnnotationMember(expr: VarExpr, ann: Annotation) -> VarBinding {
 		var cv = methodEnv.verifier;
-		if (!cv.isAnnotationType() || !VstField.?(cv.compound.memberMap[ann.name.image])) return UnsupportedQuery(ann);
+		if (ann.query != null || !cv.isAnnotationType() || !VstField.?(cv.compound.memberMap[ann.name.image])) return UnsupportedQuery(ann);
 		// read the parameter like any other field of "this"
 		var param: Expr = VarExpr.new(null, null, VstIdent<TypeRef>.new(ann.name, 0, null));
 		if (ann.args != null) {
@@ -2236,9 +2262,17 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		if (binding.none()) errAtToken(expr.ident.name).UnresolvedMember(expr.ident.name, false, etype);
 		return binding;
 	}
+	def NotAValue(range: FileRange, outerType: Type) -> Type {
+		var msg = if(outerType == null, "an annotation cannot be used here",
+			Strings.format1("an annotation cannot be a value of type %q", outerType.render));
+		errAtRange(range).set("AnnotationError", msg);
+		return if(outerType == null, getErrorType(), outerType);	// avoids a second error
+	}
 	def UnsupportedQuery(ann: Annotation) -> VarBinding {
 		methodEnv.verifier.resolveAnnotation(ann, VSTKind.Value);
-		if (ann.binding != null || ann.alias != null) {
+		if (ann.query != null) {
+			errAtRange(ann.range()).set("AnnotationError", "annotations can only be queried inside an annotation");
+		} else if (ann.binding != null || ann.alias != null) {
 			errAtRange(ann.range()).set("AnnotationError", "annotation queries are not supported yet");
 		}
 		return VarBinding.None;
@@ -2444,6 +2478,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return getErrorType();
 	}
 	def visitIndex(expr: IndexExpr, outer: Type) -> Type {
+		if (inAnnotation && expr.asAnnotation() != null) return NotAValue(expr.range(), outer);	// "C.@a[i]"
 		return checkIndexedRead(expr, outer);
 	}
 	def visitRange(expr: RangeExpr, outer: Type) -> Type {
