@@ -309,19 +309,29 @@ class AnnotationArgChecker extends TypeChecker {
 		}
 		return p;
 	}
-	// "C.@a.v" or "C.@a.?", where "@a" is attached to the declaration of the type "C"
+	// "C.@a.v" or "C.@a.?", where "@a" is attached to the declaration of "C", which can also be a member like "D.f"
 	def lookupQuery(expr: VarExpr) -> VarBinding {
 		var query = if(expr.isQuery(), expr, VarExpr.!(expr.expr)), ann = query.expr.asAnnotation();
 		if (ann != null) return lookupAnnotationMember(query, ann);	// "@p.@a"
 		if (!VarExpr.?(query.expr)) return NotQueryable(query);
-		var decl: Decl;
-		match (lookupBinding(VarExpr.!(query.expr), null)) {
+		var named = VarExpr.!(query.expr), decl: Decl;
+		match (lookupBinding(named, null)) {
 			None => return VarBinding.None;
 			Void => ;
 			Type(t) => decl = declOf(t);
 			VariantCase(receiver, member) => decl = member.decl;
 			LayoutDecl(d) => decl = d;
-			_ => return NotQueryable(query);
+			ClassField(receiver, member) => decl = fieldDecl(member);
+			ComponentField(member) => decl = member;
+			ClassMethod(receiver, member, typeArgs) => decl = member;
+			ComponentMethod(member, typeArgs) => decl = member;
+			ClassNew(receiver, member, funcType) => decl = member;
+			EnumConst(member) => decl = member;
+			LayoutFieldDecl(member) => decl = member;
+			_ => {
+				decl = findEnumField(named);
+				if (decl == null) return NotQueryable(query);
+			}
 		}
 		var binding = lookupAnnotationType(query.ident.name);
 		if (binding == null) return VarBinding.None;
@@ -335,8 +345,22 @@ class AnnotationArgChecker extends TypeChecker {
 		return if(p == null, VarBinding.None, expr.bind(null, VarBinding.AnnotationQuery(decl, binding, p), p.vtype));
 	}
 	private def NotQueryable(query: VarExpr) -> VarBinding {
-		errAtRange(FileRanges.ofExpr(query.expr)).set("AnnotationError", "only the annotations of a type can be queried so far");
+		errAtRange(FileRanges.ofExpr(query.expr)).set("AnnotationError", "only a type or a member of a type has annotations that can be queried");
 		return VarBinding.None;
+	}
+	// The annotations on a parameter like "x" in "class C(x: int)" are those of the field that it declares.
+	private def fieldDecl(f: VstField) -> Decl { return if(f.param != null, f.param, f); }
+	// Find the declaration of "E.x", where "x" is a parameter of the enum "E". It is bound to an operator, not a field.
+	private def findEnumField(expr: VarExpr) -> Decl {
+		if (!VarExpr.?(expr.expr)) return null;
+		match (VarExpr.!(expr.expr).varbind) {
+			Type(t) => if (EnumType.?(t)) {
+				var member = EnumType.!(t).enumDecl.memberMap[expr.ident.name.image];
+				if (VstField.?(member)) return fieldDecl(VstField.!(member));
+			}
+			_ => ;
+		}
+		return null;
 	}
 	// The declaration of {t}, or null if it has none, e.g. "int" or "Array<C>".
 	private def declOf(t: Type) -> Decl {
@@ -574,8 +598,9 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		if (Exception.?(r.1)) return r.1;
 		if (q.param == null) return Bool.box(r.0);
 		if (r.0) return r.1;
-		var query = VarExpr.!(expr.expr), name = VarExpr.!(query.expr).ident.name.image;
-		return newException(expr.range(), use, Strings.format2("\"%s\" has no annotation \"%s\"", name, q.binding.name()));
+		var buf = StringBuilder.new().putc('\"');
+		AnnotationEvaluators.renderName(VarExpr.!(expr.expr).expr, buf).put1("\" has no annotation \"%s\"", q.binding.name());
+		return newException(expr.range(), use, buf.toString());
 	}
 	private def runQuery(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> (bool, Result) {
 		var vec = Vector<(Annotation, Annotation)>.new(), ex = findAttached(q.decl, q.binding, vec);
@@ -645,6 +670,12 @@ component AnnotationEvaluators {
 	def hashQuery(q: VarBinding) -> int {
 		var x = VarBinding.AnnotationQuery.!(q), token = if(x.param != null, x.param.token, x.binding.token);
 		return token.beginLine * 31 + token.beginColumn + if(x.decl != null, x.decl.token.beginLine * 1023);
+	}
+	// Render {e}, a name like "C.f".
+	def renderName(e: Expr, buf: StringBuilder) -> StringBuilder {
+		var v = VarExpr.!(e);
+		if (v.expr != null) renderName(v.expr, buf).putc('.');
+		return buf.puts(v.ident.name.image);
 	}
 	def notSingle(ann: Annotation, count: int) -> string {
 		return Strings.format2("annotation alias \"%s\" used as a value must stand for one annotation, not %d", ann.name.image, count);
@@ -764,7 +795,7 @@ class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
 		if (decl == null) return;	// a parameter of an alias, e.g. in "def @w[@p] = @v[@p 1]"; depends on the use of @w
 		var targets = getTargets(decl);
 		if (targets != ALL && (targets & maskOf(ann.target)) == 0) {
-			var buf = describe(ann, written).put1(" cannot be attached to %s", ann.target.name);
+			var buf = describe(ann, written).put1(" cannot be attached to %s", if(ann.target == VSTKind.FieldAndFormal, "Field or Formal", ann.target.name));
 			var sep = ", only to ";
 			for (c in kinds.cases) {
 				if ((targets & (1L << u6.!(c.tag))) == 0) continue;
@@ -808,6 +839,7 @@ class AnnotationTargetChecker(builtins: BuiltinAnnotations) {
 		return vec;
 	}
 	private def maskOf(kind: VSTKind) -> long {
+		if (kind == VSTKind.FieldAndFormal) return maskOf(VSTKind.Field) | maskOf(VSTKind.Formal);
 		for (c in kinds.cases) if (Strings.equal(c.name(), kind.name)) return 1L << u6.!(c.tag);
 		return V3.fail1("no target kind for %s", kind.name);
 	}
