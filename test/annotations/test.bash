@@ -23,12 +23,30 @@ function do_print_tests() {
 	cd ..
 }
 
+# Check the errors for ./inst/*.v3, which are only found when compiling the instantiations that a program uses
+function do_inst_tests() {
+	cd inst
+	print_status Instantiation ""
+	rm -f $OUT/inst.out
+	for t in *.v3; do
+		echo "== $t" >> $OUT/inst.out
+		run_v3c "" -colors=false -target=x86-64-linux -output=$OUT $t > $OUT/inst.err 2>&1
+		grep "Error" $OUT/inst.err >> $OUT/inst.out
+	done
+	diff expected.txt $OUT/inst.out > $OUT/inst.diff
+	local code=$?
+	check $code $OUT/inst.diff
+	if [ $code != 0 ]; then exit $code; fi
+	cd ..
+}
+
 if [ $# -gt 0 ]; then
 	TESTS="$@"
 else
 	do_parser_tests
 	do_seman_tests
 	do_print_tests
+	do_inst_tests
 
 	TESTS=*.v3
 fi

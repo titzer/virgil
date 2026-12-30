@@ -100,7 +100,7 @@ component BuiltinAnnotationSource {
 class AnnotationChecker(verifier: Verifier) {
 	private def queue = Vector<(Annotation, VstCompoundVerifier, VstAnnotationAlias)>.new();
 	private def attached = Vector<(List<Annotation>, VstCompoundVerifier)>.new();
-	private def queries = Vector<(VarExpr, List<(Expr, bool)>)>.new();	// outside of annotations
+	private def queries = Vector<CodeQuery>.new();
 	private def typeUses = HashMap<Decl, TypeUse>.new(AnnotationEvaluators.hashAnyDecl, Decl.==);
 	private def ERROR = verifier.ERROR;
 
@@ -127,9 +127,8 @@ class AnnotationChecker(verifier: Verifier) {
 		if (tref != null) anns = tref.annotations;
 		return typeUses[decl] = TypeUse.new(decl.token, anns);
 	}
-	// Add {expr}, e.g. "C.@a.v", which is not in an annotation. It is only evaluated if {guards} have the given values.
-	def addQuery(expr: VarExpr, guards: List<(Expr, bool)>) {
-		queries.put(expr, guards);
+	def addQuery(query: CodeQuery) {
+		queries.put(query);
 	}
 	def check() {
 		// checking an annotation can depend on queries in its alias's expansion and defaults, so bind them all first
@@ -220,25 +219,24 @@ class AnnotationChecker(verifier: Verifier) {
 		if (!ERROR.noErrors) return;
 		// replace the queries in ordinary code by their values, but only after evaluating all of them, since guards have queries too
 		var values = Vector<VarBinding>.new();
-		for (i = 0; i < queries.length && ERROR.notTooMany; i++) values.put(evalQuery(queries[i].0, queries[i].1, evaluator));
+		for (i = 0; i < queries.length && ERROR.notTooMany; i++) values.put(evalQuery(queries[i], evaluator));
 		if (!ERROR.noErrors) return;
-		for (i < values.length) queries[i].0.varbind = values[i];
+		for (i < values.length) queries[i].expr.varbind = values[i];
 	}
-	private def evalQuery(expr: VarExpr, guards: List<(Expr, bool)>, evaluator: AnnotationEvaluator) -> VarBinding {
-		for (l = guards; l != null; l = l.tail) {
-			if (findNonConstant(l.head.0) != null) continue;
-			match (evaluator.evalExpr(l.head.0, null)) {
-				// never runs, e.g. "if(C.@a.?, C.@a.v, 0)" without @a
-				x: Box<bool> => if (x.val != l.head.1) return VarBinding.DefaultValue(expr.exactType);
-				null => if (l.head.1) return VarBinding.DefaultValue(expr.exactType);	// false
-				_ => ;	// an exception
+	private def evalQuery(query: CodeQuery, evaluator: AnnotationEvaluator) -> VarBinding {
+		var t = query.expr.exactType, guards: List<(Expr, bool)>;
+		for (l = query.guards; l != null; l = l.tail) if (findNonConstant(l.head.0) == null) guards = List.new(l.head, guards);
+		query.guards = guards;
+		evaluator.instantiate(null, null);
+		if (evaluator.neverRuns(query)) return VarBinding.DefaultValue(t);
+		match (evaluator.evalRead(query)) {
+			x: Exception => {
+				if (evaluator.isTypeDependent) return VarBinding.DependentQuery(query);
+				evaluator.reportFor("query", x);
 			}
+			x: Val => return VarBinding.Const(x, t);
 		}
-		match (evaluator.evalRead(expr)) {
-			x: Exception => evaluator.reportFor("query", x);
-			x: Val => return VarBinding.Const(x, expr.exactType);
-		}
-		return VarBinding.Const(null, expr.exactType);
+		return VarBinding.Const(null, t);
 	}
 	private def evalDefaults(params: List<ParamDecl>, evaluator: AnnotationEvaluator) {
 		for (l = params; l != null; l = l.tail) evaluator.checkDefault(l.head);
@@ -529,8 +527,11 @@ class AnnotationArgChecker extends TypeChecker {
 			None => return (false, null);
 			Void => ;
 			Type(t) => {
-				if (TypeParamType.?(t)) return OfTypeParam(named);
-				decl = declOf(t);
+				if (TypeParamType.?(t)) {
+					errAtRange(named.range()).set("AnnotationError", "a query of a type parameter is only supported after \".@type.@def\"");
+					return (false, null);
+				}
+				decl = AnnotationEvaluators.declOf(t);
 			}
 			Local(d) => {
 				if (names == this || d == names.methodEnv.thisParam) { NotQueryable(query); return (false, null); }
@@ -584,15 +585,24 @@ class AnnotationArgChecker extends TypeChecker {
 		}
 		var e = VarExpr.!(named.expr).expr, numErrors = ERROR.numErrors, t = typeOf(e);
 		if (ERROR.numErrors != numErrors) return (false, null);
-		if (TypeParamType.?(t)) return OfTypeParam(e);
-		return (true, declOf(t));
+		if (TypeParamType.?(t)) return (true, TypeParamDecl.new(TypeParamType.!(t)));	// not in an annotation, where it is not in scope
+		if (TypeVarType.?(t)) {
+			errAtRange(FileRanges.ofExpr(e)).set("AnnotationError", "the type of this depends on type arguments that are not given");
+			return (false, null);
+		}
+		return (true, AnnotationEvaluators.declOf(t));
 	}
-	// The static type of {e}, where "C.f" means the field, not a function that reads it.
+	// The static type of {e}, where "C.f" means the field, not a function that reads it, and "T" is a type parameter.
 	private def typeOf(e: Expr) -> Type {
-		if (VarExpr.?(e) && VarExpr.!(e).expr != null) {
+		if (VarExpr.?(e)) {
 			var v = VarExpr.!(e);
 			match (names.lookupBinding(v, null)) {
 				None => return null;
+				Type(t) => {
+					if (TypeParamType.?(t)) return t;
+					errAtRange(v.range()).TypeExprError(t);
+					return null;
+				}
 				ClassField(receiver, member) => return Function.getReturnType(v.exactType);
 				LayoutFieldDecl(member) => return member.mtref.getType();
 				_ => {
@@ -602,10 +612,6 @@ class AnnotationArgChecker extends TypeChecker {
 			}
 		}
 		return names.inferClosedType(e);
-	}
-	private def OfTypeParam(e: Expr) -> (bool, Decl) {
-		errAtRange(FileRanges.ofExpr(e)).set("AnnotationError", "a query of a type parameter is not supported yet");
-		return (false, null);
 	}
 	private def isVariantCase(expr: Expr) -> bool {
 		return VarExpr.?(expr) && VarExpr.!(expr).varbind.tag == VarBinding.VariantCase.tag;
@@ -630,15 +636,6 @@ class AnnotationArgChecker extends TypeChecker {
 		var member = EnumType.!(etype).enumDecl.memberMap[expr.ident.name.image];
 		return if(VstField.?(member), fieldDecl(VstField.!(member)));
 	}
-	// The declaration of {t}, or null if it has none, e.g. "int" or "Array<C>".
-	private def declOf(t: Type) -> Decl {
-		match (t) {
-			x: ClassType => return x.classDecl;
-			x: EnumType => return x.enumDecl;
-			x: ComponentType => return x.componentDecl;
-			_ => return null;
-		}
-	}
 	// Find the annotation type {name}, or report an error.
 	private def lookupAnnotationType(name: Token) -> VstAnnotationDecl {
 		if (name.image.length == 1) return methodEnv.verifier.verifier.prog.vst.builtins.any;	// "C.@"
@@ -649,6 +646,31 @@ class AnnotationArgChecker extends TypeChecker {
 			_ => errAtToken(name).UnresolvedIdentifier(name);
 		}
 		return null;
+	}
+}
+
+// Stands for the declaration of the type that a type parameter is instantiated with.
+class TypeParamDecl extends Decl {
+	def param: TypeParamType;
+	new(param) super(param.token) { }
+}
+
+// A query in ordinary code, e.g. "x.@a.v". It only runs if {guards} have the given values. If its value depends on
+// {typeParams}, which are all those that are in scope, it is evaluated for each instantiation of the code that it is in.
+class CodeQuery(expr: VarExpr, var guards: List<(Expr, bool)>, typeParams: Array<Type>) {
+	def binding = expr.varbind;		// {expr.varbind} is replaced once the value is known
+	private def values = HashMap<Array<Type>, Result>.new(Arrays.hash(0, _, Type.hash), Arrays.equal<Type>);
+
+	// The value for {typeArgs}, which is always the same one. {null} is either zero or, if there was an exception, unused.
+	def eval(prog: Program, typeArgs: Array<Type>) -> Result {
+		if (!values.has(typeArgs)) values[typeArgs] = prog.vst.annotationEvaluator.evalInstance(this, typeArgs);
+		return values[typeArgs];
+	}
+	def evalOrZero(prog: Program, typeArgs: Array<Type>) -> Val {
+		match (eval(prog, typeArgs)) {
+			x: Val => return x;
+			_ => return Values.BOTTOM;
+		}
 	}
 }
 
@@ -669,6 +691,11 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	private def finding = Vector<(Decl, VstAnnotationDecl)>.new();
 	private def running = Vector<(ParamDecl, Annotation, Annotation)>.new();
 	private def targets = HashMap<VstAnnotationDecl, long>.new(AnnotationEvaluators.hashDecl, VstAnnotationDecl.==);	// see {getTargets}
+	// the instantiation that queries in ordinary code are being evaluated for, if any, and which type parameters mattered
+	private var typeParams: Array<Type>;
+	private var typeArgs: Array<Type>;
+	private def usedParams = Vector<int>.new();
+	var isTypeDependent: bool;		// was a type parameter needed, but not known?
 
 	// Set the value of {ann}, or report why it has none.
 	def eval(ann: Annotation) {
@@ -878,12 +905,51 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		f.constness = Constness.Evaluated;
 		return f.constValue;
 	}
-	// Evaluate {expr}, which is not in an annotation: "C.@a.v", "C.@a.?", "C.@r.length", or "C.@r[i].v".
-	def evalRead(expr: VarExpr) -> Result {
-		match (expr.varbind) {
-			x: VarBinding.AnnotationQuery => return copyArrays(evalQuery(expr, x, null));
+	// Evaluate the next queries for {typeArgs}, the values of {typeParams}, or {null} if they are not known.
+	def instantiate(typeParams: Array<Type>, typeArgs: Array<Type>) {
+		this.typeParams = typeParams;
+		this.typeArgs = typeArgs;
+		usedParams.resize(0);
+		isTypeDependent = false;
+	}
+	// Evaluate {query} for {typeArgs}.
+	def evalInstance(query: CodeQuery, typeArgs: Array<Type>) -> Result {
+		instantiate(query.typeParams, typeArgs);
+		if (neverRuns(query)) return prog.getDefaultValue(query.expr.exactType);
+		match (evalRead(query)) {
+			x: Exception => {
+				var buf = StringBuilder.new().puts(x.error);
+				for (i < usedParams.length) {
+					var p = usedParams[i];
+					buf.puts(if(i == 0, ", where ", " and ")).put2("\"%q\" is \"%q\"", typeParams[p].render, typeArgs[p].render);
+				}
+				return Exception.new(buf.toString(), null, x.trace);
+			}
+			x: Val => return x;
+		}
+		return null;
+	}
+	// Does a guard of {query} have another value than it needs to, as in "if(C.@a.?, C.@a.v, 0)" without @a?
+	def neverRuns(query: CodeQuery) -> bool {
+		for (l = query.guards; l != null; l = l.tail) {
+			match (evalExpr(l.head.0, null)) {
+				x: Box<bool> => if (x.val != l.head.1) return true;
+				null => if (l.head.1) return true;	// false
+				_ => ;	// an exception
+			}
+		}
+		return false;
+	}
+	// Evaluate {query}: "C.@a.v", "C.@a.?", "C.@r.length", or "C.@r[i].v".
+	def evalRead(query: CodeQuery) -> Result {
+		return copyArrays(evalCodeQuery(query));
+	}
+	def evalCodeQuery(query: CodeQuery) -> Result {
+		var expr = query.expr;
+		match (query.binding) {
+			x: VarBinding.AnnotationQuery => return evalQuery(expr, x, null);
 			x: VarBinding.AnnotationQueryLength => return evalQueryLength(expr, x, null);
-			AnnotationParam(param) => return copyArrays(evalAnnotationParam(expr.expr.asAnnotation(), param, null));
+			AnnotationParam(param) => return evalAnnotationParam(expr.expr.asAnnotation(), param, null);
 			_ => return V3.fail("not a query");
 		}
 	}
@@ -913,15 +979,19 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	}
 	// Evaluate {expr}, a query that was bound to {q}, e.g. "C.@a.v".
 	def evalQuery(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> Result {
+		if (TypeParamDecl.?(q.decl)) return readAttached(expr, q, use);
 		if (queries.has(q)) return queries[q];
+		var r = readAttached(expr, q, use);
+		// an exception can be due to a cycle that does not matter when starting elsewhere
+		if (!Exception.?(r)) queries[q] = r;
+		return r;
+	}
+	private def readAttached(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> Result {
 		var t = findAttached(q.decl, q.binding, expr.range(), use);
 		if (t.1 != null) return t.1;
 		if (q.param == null) return Bool.box(t.0.length > 0);
 		if (t.0.length == 0) return absent(VarExpr.!(expr.expr), expr.range(), use);
-		var r = evalArg(q.param, t.0[0].0, t.0[0].1);	// if there are more, {AnnotationTargetChecker} reports it
-		// an exception can be due to a cycle that does not matter when starting elsewhere
-		if (!Exception.?(r)) queries[q] = r;
-		return r;
+		return evalArg(q.param, t.0[0].0, t.0[0].1);	// if there are more, {AnnotationTargetChecker} reports it
 	}
 	// Evaluate {expr}, "C.@a.length", which was bound to {q}.
 	def evalQueryLength(expr: VarExpr, q: VarBinding.AnnotationQueryLength, use: Annotation) -> Result {
@@ -938,6 +1008,12 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	// without a declaration. This is for a query at {range}. The result is always the same, so that {evalArg} can
 	// detect cycles.
 	private def findAttached(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
+		if (TypeParamDecl.?(decl)) {
+			var i = indexOf(TypeParamDecl.!(decl).param);
+			if (i >= 0) return findAttached(AnnotationEvaluators.declOf(typeArgs[i]), binding, range, use);
+			isTypeDependent = true;
+			return (null, newException(range, use, "the result of this query depends on a type parameter"));
+		}
 		if (decl == null) return findWithoutDecl(binding, range, use);
 		var key = (decl, binding);
 		if (found.has(key)) return (found[key], null);
@@ -963,6 +1039,17 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		finding.resize(finding.length - 1);
 		if (result.1 == null) found[key] = result.0;	// an exception is not remembered, for the same reason as in {evalQuery}
 		return result;
+	}
+	// The index of {param} in {typeParams}, or -1 if its value is not known.
+	private def indexOf(param: TypeParamType) -> int {
+		if (typeArgs == null) return -1;
+		for (i < typeParams.length) {
+			if (typeParams[i] != param) continue;
+			for (j < usedParams.length) if (usedParams[j] == i) return i;
+			usedParams.put(i);
+			return i;
+		}
+		return -1;
 	}
 	// Add the implicit annotations that {decl} has to {vec}, which has the explicit ones, in the order of their types.
 	private def addAllImplicit(decl: Decl, range: FileRange, use: Annotation, vec: Vector<(Annotation, Annotation)>) -> Exception {
@@ -1167,6 +1254,15 @@ component AnnotationScopes {
 	}
 }
 component AnnotationEvaluators {
+	// The declaration of {t}, or null if it has none, e.g. "int" or "Array<C>".
+	def declOf(t: Type) -> Decl {
+		match (t) {
+			x: ClassType => return x.classDecl;
+			x: EnumType => return x.enumDecl;
+			x: ComponentType => return x.componentDecl;
+			_ => return null;
+		}
+	}
 	// The method that generated code is said to be in.
 	def newMethod(root: VstClass) -> VstMethod {
 		var func = VstFunc.new(VstList<ParamDecl>.new(root.token.range(), null), ReturnType.Void, null);
@@ -1328,6 +1424,7 @@ class AnnotationArgSsaGen extends VstSsaGen {
 			x: VarBinding.AnnotationQuery => return addResult(expr.exactType, evaluator.evalQuery(expr, x, use), env);
 			x: VarBinding.AnnotationQueryLength => return addResult(Int.TYPE, evaluator.evalQueryLength(expr, x, use), env);
 			Const(val, vtype) => return addResult(vtype, val, env);
+			DependentQuery(query) => return addResult(expr.exactType, evaluator.evalCodeQuery(query), env);	// in a guard
 			_ => return genVarRead(genReceiver(expr.receiver, env), expr.varbind, env.at(exprSource(expr)));
 		}
 	}
