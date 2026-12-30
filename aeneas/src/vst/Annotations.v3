@@ -5,6 +5,7 @@
 // is parsed and verified like a user file, and registered before any user file.
 class BuiltinAnnotations(file: VstFile) {
 	def root = BuiltinAnnotationSource.addRoot(file);			// the type of any annotation
+	def any = BuiltinAnnotationSource.newAny(root);				// what the query "C.@" names: annotations of any type
 	def target = BuiltinAnnotationSource.find(file, "@target");		// restricts what an annotation type can be attached to
 	def repeatable = BuiltinAnnotationSource.find(file, "@repeatable");	// allows an annotation type to be applied more than once
 	def required = BuiltinAnnotationSource.find(file, "@required");		// an annotation field that must be given a value
@@ -16,6 +17,8 @@ class BuiltinAnnotations(file: VstFile) {
 	def isMeta(decl: VstAnnotationDecl) -> bool {
 		return decl != null && (decl == target || decl == repeatable || decl == required || decl == scoped || decl == inherited);
 	}
+	// Is the result of a query for {decl} a list?
+	def isList(decl: VstAnnotationDecl) -> bool { return decl.isAny() || isOn(repeatable, decl); }
 	// The set of the target kinds that match {kind}.
 	def maskOf(kind: VSTKind) -> long {
 		if (kind == VSTKind.FieldAndFormal) return maskOf(VSTKind.Field) | maskOf(VSTKind.Formal);
@@ -75,6 +78,11 @@ component BuiltinAnnotationSource {
 		file.classes.put(root);
 		file.classes.put(c.decl);
 		return root;
+	}
+	def newAny(root: VstClass) -> VstAnnotationDecl {
+		var decl = VstAnnotationDecl.new(false, root.token, null, null, null);
+		decl.declClass = root;
+		return decl;
 	}
 	def targetKinds(file: VstFile) -> VstEnum { return file.enums[0]; }
 	def find(file: VstFile, name: string) -> VstAnnotationDecl {
@@ -247,9 +255,9 @@ class AnnotationChecker(verifier: Verifier) {
 	// expansion, on the lists that are given to the alias, so {AnnotationEvaluator} checks it again at each use.
 	private def checkSingle(what: string, ann: Annotation, cv: VstCompoundVerifier) -> bool {
 		var builtins = verifier.prog.vst.builtins;
-		if (ann.isList() || (ann.isUnknownCount() && builtins != null && builtins.isOn(builtins.repeatable, ann.getQueried()))) {
+		if (ann.isList() || (ann.isUnknownCount() && builtins != null && builtins.isList(ann.getQueried()))) {
 			cv.errAtRange(ann.range()).set("AnnotationError", Strings.format2("%s must be a single annotation, but \"%s\" is a list",
-				what, ann.name.image));
+				what, AnnotationEvaluators.nameOf(ann)));
 			return false;
 		}
 		if (ann.expanded == null) return true;
@@ -276,6 +284,12 @@ class AnnotationChecker(verifier: Verifier) {
 			}
 		}
 		if (actual == null || actual == expected) return true;
+		if (actual.isAny()) {
+			cv.errAtRange(ann.range()).set("AnnotationError", Strings.format3(
+				"parameter \"%s\" must be of type \"%s\", but the type of \"%s\" is not known",
+				param.name(), expected.name(), AnnotationEvaluators.nameOf(a)));
+			return false;
+		}
 		cv.errAtRange(ann.range()).set("AnnotationError", Strings.format3("parameter \"%s\" must be of type \"%s\", not \"%s\"",
 			param.name(), expected.name(), actual.name()));
 		return false;
@@ -363,7 +377,9 @@ class AnnotationArgChecker extends TypeChecker {
 	// or "@r.!(@p).v"
 	def lookupAnnotationMember(expr: VarExpr, ann: Annotation) -> VarBinding {
 		if (ann.query != null) {
-			var decl = bindQueried(ann), p = if(decl != null, lookupParam(expr.ident.name, decl));
+			var decl = bindQueried(ann);
+			if (decl != null && decl.isAny()) return UnknownType(expr.ident.name, ann.query);
+			var p = if(decl != null, lookupParam(expr.ident.name, decl));
 			return if(p == null, VarBinding.None, expr.bind(null, VarBinding.AnnotationParam(p), p.vtype));
 		}
 		if (ann.cast != null) {
@@ -386,6 +402,13 @@ class AnnotationArgChecker extends TypeChecker {
 		var p = lookupParam(token, decl);
 		return if(p == null, VarBinding.None, expr.bind(null, VarBinding.AnnotationParam(p), p.vtype));
 	}
+	// Report that {token} cannot be read from {query}, "C.@", or an element of it.
+	private def UnknownType(token: Token, query: VarExpr) -> VarBinding {
+		var name = AnnotationEvaluators.renderName(query, StringBuilder.new()).toString();
+		var buf = StringBuilder.new().put2("cannot read \"%s\" of an element of \"%s\", whose type is not known", token.image, name);
+		errAtToken(token).set("AnnotationError", buf.put2("; use a cast, e.g. \"@a.!(%s[0]).%s\"", name, token.image).toString());
+		return VarBinding.None;
+	}
 	// Find the parameter {token} of {decl}, whose value is being read, or report an error.
 	private def lookupParam(token: Token, decl: VstAnnotationDecl) -> ParamDecl {
 		var p = decl.findParam(token.image);
@@ -397,8 +420,8 @@ class AnnotationArgChecker extends TypeChecker {
 		}
 		return p;
 	}
-	// "C.@a.v", "C.@a.?", or "C.@a.length". "C.@a" itself is only a value for a parameter that is an annotation, which
-	// {AnnotationChecker} handles.
+	// "C.@a.v", "C.@a.?", or "C.@a.length", and likewise for "C.@". "C.@a" itself is only a value for a parameter that
+	// is an annotation, which {AnnotationChecker} handles.
 	def lookupQuery(expr: VarExpr, outerType: Type) -> VarBinding {
 		if (expr.isQuery()) {
 			if (!bindQuery(expr).none()) NotAValue(expr.range(), outerType);
@@ -408,8 +431,9 @@ class AnnotationArgChecker extends TypeChecker {
 		match (bindQuery(query)) {
 			AnnotationQuery(decl, binding, none) => {
 				if (Strings.equal(token.image, "?")) return expr.bind(null, VarBinding.AnnotationQuery(decl, binding, null), Bool.TYPE);
-				if (isRepeatable(binding)) {
+				if (isList(binding)) {
 					if (Strings.equal(token.image, "length")) return expr.bind(null, VarBinding.AnnotationQueryLength(decl, binding), Int.TYPE);
+					if (binding.isAny()) return UnknownType(token, query);
 					var name = AnnotationEvaluators.renderName(query, StringBuilder.new()).toString();
 					var buf = StringBuilder.new().put2("cannot read \"%s\" of \"%s\", which is a list of annotations", token.image, name);
 					errAtToken(token).set("AnnotationError", buf.put2("; use e.g. \"%s[0].%s\"", name, token.image).toString());
@@ -426,14 +450,14 @@ class AnnotationArgChecker extends TypeChecker {
 		methodEnv.verifier.resolveAnnotation(ann, VSTKind.Value);
 		if (bindQuery(ann.query).none()) return null;
 		var binding = ann.getQueried();
-		if (isRepeatable(binding) || ann.args == null) return binding;
+		if (isList(binding) || ann.args == null) return binding;
 		errAtRange(ann.range()).set("AnnotationError", Strings.format1("\"%s\" is not a list of annotations, because it is not @repeatable",
 			ann.name.image));
 		return null;
 	}
-	private def isRepeatable(decl: VstAnnotationDecl) -> bool {
+	private def isList(decl: VstAnnotationDecl) -> bool {
 		var builtins = methodEnv.verifier.verifier.prog.vst.builtins;
-		return builtins != null && builtins.isOn(builtins.repeatable, decl);
+		return builtins != null && builtins.isList(decl);
 	}
 	// Bind {query}, "C.@a", where "@a" is attached to the declaration of "C", which can also be a member like "D.f".
 	private def bindQuery(query: VarExpr) -> VarBinding {
@@ -502,6 +526,7 @@ class AnnotationArgChecker extends TypeChecker {
 	}
 	// Find the annotation type {name}, or report an error.
 	private def lookupAnnotationType(name: Token) -> VstAnnotationDecl {
+		if (name.image.length == 1) return methodEnv.verifier.verifier.prog.vst.builtins.any;	// "C.@"
 		match (methodEnv.typeEnv.lookup(name.image)) {
 			x: V3Annotation_TypeCon => return x.annotationDecl;
 			x: V3AnnotationAlias_TypeCon => errAtToken(name).set("AnnotationError",
@@ -605,7 +630,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 			var ex = if(ann.query != null, addQueried(ann, use, list), addParam(ann.param, use, list));
 			if (ex != null) return ex;
 			if (i < 0 || i >= list.length) {
-				var msg = StringBuilder.new().put3("index %d is out of bounds for \"%s\", which has length %d", i, ann.name.image, list.length);
+				var msg = StringBuilder.new().put3("index %d is out of bounds for \"%s\", which has length %d", i, AnnotationEvaluators.nameOf(ann), list.length);
 				return newException(ann.index.range(), use, msg.toString());
 			}
 			vec.put(list[i]);
@@ -770,9 +795,10 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		AnnotationEvaluators.renderName(query.expr, buf).put1("\" has no annotation \"%s\"", query.ident.name.image);
 		return newException(range, use, buf.toString());
 	}
-	// Find the annotations of type {binding} that {decl} has, which are explicitly attached or implicit, each with the
-	// alias use for the parameters it refers to. {decl} is null for a type without a declaration. This is for a query
-	// at {range}. The result is always the same, so that {evalArg} can detect cycles.
+	// Find the annotations of type {binding}, which can be {BuiltinAnnotations.any}, that {decl} has. They are explicitly
+	// attached or implicit, and each has the alias use for the parameters it refers to. {decl} is null for a type
+	// without a declaration. This is for a query at {range}. The result is always the same, so that {evalArg} can
+	// detect cycles.
 	private def findAttached(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
 		if (decl == null) return findWithoutDecl(binding, range, use);
 		var key = (decl, binding);
@@ -785,18 +811,34 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		for (l = if(decl.annotations != null, decl.annotations.list); l != null && ex == null; l = l.tail) {
 			for (e in if(l.head.alias != null, l.head.expanded, [l.head])) {
 				var known = e.getKnownType();	// null for "@ps[i]"
-				if (known != null && known != binding) continue;	// could be a cycle that does not matter
+				// skip others, since they could be a cycle that does not matter
+				if (known != null && known != binding && !known.isAny() && !binding.isAny()) continue;
 				var list = Vector<(Annotation, Annotation)>.new();
 				ex = addAnnotations(e, e.use, list);
 				if (ex != null) break;
-				for (i < list.length) if (list[i].0.binding == binding) vec.put(list[i]);
+				for (i < list.length) if (binding.isAny() || list[i].0.binding == binding) vec.put(list[i]);
 			}
 		}
+		if (ex == null && binding.isAny()) ex = addAllImplicit(decl, range, use, vec);
 		var result = (vec.extract(), ex);
-		if (ex == null && result.0.length == 0) result = findImplicit(decl, binding, range, use);
+		if (ex == null && result.0.length == 0 && !binding.isAny()) result = findImplicit(decl, binding, range, use);
 		finding.resize(finding.length - 1);
 		if (result.1 == null) found[key] = result.0;	// an exception is not remembered, for the same reason as in {evalQuery}
 		return result;
+	}
+	// Add the implicit annotations that {decl} has to {vec}, which has the explicit ones, in the order of their types.
+	private def addAllImplicit(decl: Decl, range: FileRange, use: Annotation, vec: Vector<(Annotation, Annotation)>) -> Exception {
+		var builtins = prog.vst.builtins, decls = prog.vst.annotationDecls, numExplicit = vec.length;
+		for (i < decls.length) {
+			var d = decls[i], explicit = false;
+			if (!builtins.isOn(builtins.scoped, d) && !builtins.isOn(builtins.inherited, d)) continue;
+			for (j < numExplicit) if (vec[j].0.binding == d) explicit = true;
+			if (explicit) continue;
+			var t = findAttached(decl, d, range, use);
+			if (t.1 != null) return t.1;
+			vec.puta(t.0);
+		}
+		return null;
 	}
 	// Find the implicit annotation of type {binding} that {decl} has, if any, because it has no explicit one. It is that of
 	// the parent of {decl}, or else that of the nearest container of a kind that can have one, or else the default.
@@ -824,6 +866,10 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	// A type without a declaration, e.g. "int", is treated as if it were declared outside of any file.
 	private def findWithoutDecl(binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
 		var builtins = prog.vst.builtins;
+		if (binding.isAny()) {
+			var vec = Vector<(Annotation, Annotation)>.new(), ex = addAllImplicit(null, range, use, vec);
+			return (vec.extract(), ex);
+		}
 		if (!builtins.isOn(builtins.scoped, binding)) return ([], null);
 		var t = getTargets(binding);
 		if (t.1 != null) return (null, t.1);
@@ -1012,6 +1058,12 @@ component AnnotationEvaluators {
 		var v = VarExpr.!(e);
 		if (v.expr != null) renderName(v.expr, buf).putc('.');
 		return buf.puts(v.ident.name.image);
+	}
+	// The name of {ann} for an error message. For a query, include what it is applied to, since "@" alone is not clear.
+	def nameOf(ann: Annotation) -> string {
+		if (ann.query == null) return ann.name.image;
+		for (e = ann.query.expr; e != null; e = VarExpr.!(e).expr) if (!VarExpr.?(e)) return ann.name.image;
+		return renderName(ann.query, StringBuilder.new()).toString();
 	}
 	// Render {val}, of type {t}, as it could be written in an annotation.
 	def renderValue(val: Val, t: Type, buf: StringBuilder) -> StringBuilder {

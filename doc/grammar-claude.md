@@ -256,6 +256,7 @@ MemberRef ::= id TypeArgs?                   // named member; keywords are accep
             | BinOp                          // operator member, e.g. .+  .==
             | decimal                        // tuple element, e.g. .0
             | AnnotationName                 // [annotations] annotation query, e.g. x.@ann
+            | '@'                            // [annotations] all annotations, x.@
             | '~'
             | '[]=' | '[]'                   // index operator members
 
