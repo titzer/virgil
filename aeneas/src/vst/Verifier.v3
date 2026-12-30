@@ -1723,6 +1723,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 	var loopStack: List<int>;	// stack of nested loops
 	var elimError: TypeVarEliminator;
 	var inAnnotation: bool;		// checking an argument of an annotation
+	var afterIf: (Expr, bool);	// what is known after the last "if" statement, because a branch does not reach its end
 
 	new() {
 		elimError = TypeVarEliminator.new(TypeParamInferError, null);
@@ -1733,6 +1734,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		env.reset();
 		env.enterScope();
 		methodEnv.typeEnv = compound.typeEnv;
+		methodEnv.scope = compound;
 		loopStack = null;
 		flow = FLOW_THRU;
 		return methodEnv;
@@ -1746,6 +1748,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		env.enterScope();
 		var te = m.typeEnv;
 		methodEnv.typeEnv = if(te != null, te, compound.typeEnv);
+		methodEnv.scope = m;
 		if (compound.isFileScope) thisParam.ssa = VstSsaVar.new(); // XXX: move to VstSsaBuilder
 		else methodEnv.bindVar(thisParam); // "this" for methods and fields in components and classes
 		func.thisParam = thisParam;
@@ -1773,6 +1776,8 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		env.enterScope();
 		methodEnv.typeEnv = outer.typeEnv;
 		methodEnv.initOrder = outer.initOrder;
+		methodEnv.scope = outer.scope;
+		methodEnv.guards = outer.guards;
 
 		var count = 1;
 		for (params = func.params.list; params != null; params = params.tail) {
@@ -1795,18 +1800,36 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 	}
 	def visitIf(stmt: IfStmt, outer: Type) -> Type {
 		typeCheckExpr(stmt.cond, Bool.TYPE, "if condition");
+		var prev = enterGuard(stmt.cond, true);
 		var tf = typeCheckStmtWithNewScope(stmt.tbranch);
 		flow = FLOW_THRU;
+		methodEnv.guards = prev;
+		enterGuard(stmt.cond, false);
 		var ff = typeCheckStmtWithNewScope(stmt.fbranch);
+		methodEnv.guards = prev;
+		afterIf = if(isEnd(tf), (stmt.cond, false), if(isEnd(ff), (stmt.cond, true)));
 		flow = mergeFlow(tf, ff);
 		return Void.TYPE;
 	}
+	private def isEnd(flow: int) -> bool { return flow == FLOW_END || flow == FLOW_RET; }
+	// What is checked next only runs if {cond} is {value}. Returns the previous guards, to be restored afterwards.
+	private def enterGuard(cond: Expr, value: bool) -> List<(Expr, bool)> {
+		var prev = methodEnv.guards;
+		methodEnv.guards = List.new((cond, value), prev);
+		return prev;
+	}
 	def visitBlock(stmt: BlockStmt, outer: Type) -> Type {
-		var prev = methodEnv.env.enterScope();
+		var prev = methodEnv.env.enterScope(), prevScope = methodEnv.scope, prevGuards = methodEnv.guards;
 		visitAnnotations(stmt.annotations, VSTKind.Block);
-		for (l = stmt.stmts.list; l != null; l = l.tail) typeCheckStmt(l.head);
+		if (stmt.annotations != null) methodEnv.scope = BlockScope.new(stmt.annotations.list.head.name, prevScope, stmt);
+		for (l = stmt.stmts.list; l != null; l = l.tail) {
+			typeCheckStmt(l.head);
+			if (IfStmt.?(l.head) && afterIf.0 != null) enterGuard(afterIf);
+		}
 		stmt.localVars = methodEnv.env.getScopeVars();
 		methodEnv.env.exitScope(prev);
+		methodEnv.scope = prevScope;
+		methodEnv.guards = prevGuards;
 		return Void.TYPE;
 	}
 	def visitWhile(stmt: WhileStmt, outer: Type) -> Type {
@@ -2231,13 +2254,13 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		}
 		// "expr.var" -- a member expression
 		var ofQuery = VarExpr.?(expr.expr) && VarExpr.!(expr.expr).isQuery();
-		if (inAnnotation && (ofQuery || expr.isQuery())) return lookupQuery(expr, outer);
+		if (ofQuery || expr.isQuery()) return lookupQuery(expr, outer);
 		var etype: Type, inType: bool;
 		if (VarExpr.?(expr.expr)) {
 			// "var.var" -- a member of another var
 			binding = lookupBinding(VarExpr.!(expr.expr), outer);
 			match (binding) {
-				None => if (ofQuery) return binding;	// already reported
+				None => ;
 				Void => {
 					etype = Void.TYPE; inType = true;
 					binding = methodEnv.lookupTypeMember(expr, etype);
@@ -2274,17 +2297,29 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			binding = methodEnv.lookupExprMember(expr, etype, false);
 		}
 		if (binding.none()) {
-			if (expr.isQuery() && etype != null) errAtRange(expr.range()).set("AnnotationError", "annotations can only be queried inside an annotation");
-			else errAtToken(expr.ident.name).UnresolvedMember(expr.ident.name, inType, etype);
+			errAtToken(expr.ident.name).UnresolvedMember(expr.ident.name, inType, etype);
 		}
 		return binding;
 	}
-	// "x.@a", "x.@a.v", or "x.@a.?", inside an annotation
-	def lookupQuery(expr: VarExpr, outer: Type) -> VarBinding { return VarBinding.None; }
+	// "x.@a", "x.@a.v", or "x.@a.?"
+	def lookupQuery(expr: VarExpr, outer: Type) -> VarBinding {
+		return addQuery(expr, newQueryChecker().lookupQuery(expr, outer));
+	}
+	// Queries are checked as in an annotation, except that this looks up what they are applied to.
+	private def newQueryChecker() -> AnnotationArgChecker {
+		var c = AnnotationArgChecker.new(ERROR, methodEnv.verifier, null);
+		c.names = this;
+		return c;
+	}
+	private def addQuery(expr: VarExpr, binding: VarBinding) -> VarBinding {
+		if (!binding.none()) methodEnv.verifier.verifier.annotationChecker.addQuery(expr, methodEnv.guards);
+		return binding;
+	}
 	// "@a.name", either a member of the annotation parameter "@a", in a method of an annotation type, or a query
 	def lookupAnnotationMember(expr: VarExpr, ann: Annotation) -> VarBinding {
 		var cv = methodEnv.verifier, op = expr.ident.name.image, etype: Type, binding: VarBinding;
-		if (ann.query != null || !cv.isAnnotationType()) return UnsupportedQuery(ann);
+		if (ann.query != null) return addQuery(expr, newQueryChecker().lookupAnnotationMember(expr, ann));	// "C.@r[i].v"
+		if (!cv.isAnnotationType()) return UnsupportedQuery(ann);
 		if (ann.cast != null || isParam(ann)) {
 			etype = inferClosedType(expr.expr);
 			binding = methodEnv.lookupExprMember(expr, etype, false);
@@ -2316,9 +2351,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			return VarBinding.None;
 		}
 		methodEnv.verifier.resolveAnnotation(ann, VSTKind.Value);
-		if (ann.query != null) {
-			errAtRange(ann.range()).set("AnnotationError", "annotations can only be queried inside an annotation");
-		} else if (ann.binding != null || ann.alias != null) {
+		if (ann.binding != null || ann.alias != null) {
 			errAtRange(ann.range()).set("AnnotationError", "annotation queries are not supported yet");
 		}
 		return VarBinding.None;
@@ -2531,7 +2564,8 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return getErrorType();
 	}
 	def visitIndex(expr: IndexExpr, outer: Type) -> Type {
-		if (inAnnotation && expr.asAnnotation() != null) return NotAValue(expr.range(), outer);	// "C.@a[i]"
+		var ann = expr.asAnnotation();
+		if (ann != null && (inAnnotation || ann.query != null)) return NotAValue(expr.range(), outer);	// "C.@a[i]"
 		return checkIndexedRead(expr, outer);
 	}
 	def visitRange(expr: RangeExpr, outer: Type) -> Type {
@@ -2815,7 +2849,11 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		}
 	}
 	def visitBinOp(expr: BinOpExpr, outer: Type) -> Type {
-		var ltype = inferClosedType(expr.left), rtype = inferClosedType(expr.right);
+		var ltype = inferClosedType(expr.left), prev = methodEnv.guards;
+		if (expr.op.infix == V3Infix.AndAnd) enterGuard(expr.left, true);
+		if (expr.op.infix == V3Infix.OrOr) enterGuard(expr.left, false);
+		var rtype = inferClosedType(expr.right);
+		methodEnv.guards = prev;
 		var op = methodEnv.lookupInfix(expr.op.infix, ltype, rtype);
 		if (op == null) {
 			if (expr.op.infix == V3Infix.EqEq || expr.op.infix == V3Infix.NotEq) ComparisonError(expr.range(), ltype, rtype);
@@ -2837,22 +2875,23 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			return getErrorType();
 		}
 		typeCheckExpr(args[0], Bool.TYPE, what);
-		var a = args[1], atype = outer;
+		var a = args[1], atype = outer, prev = enterGuard(args[0], true);
 		if (outer != null) typeCheckExpr(a, outer, what);
 		else atype = inferClosedType(a);
+		methodEnv.guards = prev;
 
 		// 1 alternative => Value.BOTTOM for false
 		if (len == 2) return atype;
 
 		// 2 alternatives => unify types if necessary
 		var b = args[2];
-		if (outer != null) {
-			typeCheckExpr(b, outer, what);
-			return outer;
-		}
+		enterGuard(args[0], false);
+		if (outer != null) typeCheckExpr(b, outer, what);
+		var btype = if(outer == null, inferClosedType(b)); // TODO: use atype if closed
+		methodEnv.guards = prev;
+		if (outer != null) return outer;
 
 		// typecheck and unify
-		var btype = inferClosedType(b); // TODO: use atype if closed
 		var wtype = TypeSystem.widen(atype, btype);
 		if (wtype != null) {
 			if (a.exactType != wtype) typeCheckExpr(a, wtype, what);
