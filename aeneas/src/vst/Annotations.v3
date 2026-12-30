@@ -101,6 +101,7 @@ class AnnotationChecker(verifier: Verifier) {
 	private def queue = Vector<(Annotation, VstCompoundVerifier, VstAnnotationAlias)>.new();
 	private def attached = Vector<(List<Annotation>, VstCompoundVerifier)>.new();
 	private def queries = Vector<CodeQuery>.new();
+	private def classQueries = Vector<VstMethod>.new();	// the hidden methods for ".@class"
 	private def typeUses = HashMap<Decl, TypeUse>.new(AnnotationEvaluators.hashAnyDecl, Decl.==);
 	private def ERROR = verifier.ERROR;
 
@@ -130,6 +131,23 @@ class AnnotationChecker(verifier: Verifier) {
 	def addQuery(query: CodeQuery) {
 		queries.put(query);
 	}
+	// Add {query}, e.g. "x.@class.@a.v", whose value depends on the actual class of the object "x". It becomes a call to a
+	// hidden virtual method, which every subclass overrides, and whose code is the value for the class that it is in.
+	def addClassQuery(query: CodeQuery, x: ActualClassDecl) -> VarBinding {
+		var expr = query.expr, at = expr.ident.name;
+		var name = StringBuilder.new().put2("@class.%s#%d", AnnotationEvaluators.afterClass(expr), classQueries.length).toString();
+		var token = Token.new(at.fileName, name, at.beginLine, at.beginColumn);
+		var m = AnnotationEvaluators.newQueryMethod(x.classType.classDecl, token, query, null);
+		classQueries.put(m);
+		return expr.bind(x.expr, VarBinding.ClassQuery(x.classType, m), expr.exactType);
+	}
+	// Add the methods for ".@class" to their classes, which has to be done before generating any code.
+	private def addClassQueryMethods(m: VstMethod) {
+		m.receiver.members = List.new(m, m.receiver.members);
+		for (l = VstClass.!(m.receiver).subclasses; l != null; l = l.tail) {
+			addClassQueryMethods(AnnotationEvaluators.newQueryMethod(l.head, m.token, m.classQuery, m));
+		}
+	}
 	def check() {
 		// checking an annotation can depend on queries in its alias's expansion and defaults, so bind them all first
 		var numBound = queue.length;
@@ -142,6 +160,7 @@ class AnnotationChecker(verifier: Verifier) {
 			if (i >= numBound) bindArgQueries(queue[i]);
 			checkArgs(queue[i]);
 		}
+		if (ERROR.noErrors) classQueries.apply(addClassQueryMethods);
 	}
 	private def forAnnotationTypes(f: VstAnnotationDecl -> void) {
 		var decls = verifier.prog.vst.annotationDecls;
@@ -576,8 +595,8 @@ class AnnotationArgChecker extends TypeChecker {
 			return (false, null);
 		}
 		if (Strings.equal(name, "@class")) {
-			errAtToken(token).set("AnnotationError", "\".@class\" is not supported yet");
-			return (false, null);
+			var decl = findActualClass(named);
+			return (decl != null, decl);
 		}
 		if (!VarExpr.?(named.expr) || !VarExpr.!(named.expr).isDeclQuery() || !Strings.equal(VarExpr.!(named.expr).ident.name.image, "@type")) {
 			errAtToken(token).set("AnnotationError", "\".@def\" can only be used after \".@type\"");
@@ -591,6 +610,28 @@ class AnnotationArgChecker extends TypeChecker {
 			return (false, null);
 		}
 		return (true, AnnotationEvaluators.declOf(t));
+	}
+	// What stands for the declaration of the actual class in {named}, "x.@class", or null if an error was reported.
+	private def findActualClass(named: VarExpr) -> ActualClassDecl {
+		var e = named.expr, err: string;
+		if (names == this) {
+			errAtToken(named.ident.name).set("AnnotationError", "\".@class\" cannot be used in an annotation, because it is evaluated at run time");
+			return null;
+		}
+		var numErrors = ERROR.numErrors, t = names.inferClosedType(e);
+		if (ERROR.numErrors != numErrors) return null;
+		if (ClassType.?(t)) {
+			var decl = ClassType.!(t).classDecl;
+			var isAnnotation = decl.annotationDecl != null || decl == methodEnv.verifier.verifier.prog.vst.builtins.root;
+			if (!isAnnotation) return ActualClassDecl.new(named.ident.name, e, ClassType.!(t));
+			err = "\".@class\" cannot be used with an annotation";
+		} else if (TypeParamType.?(t)) {
+			err = "\".@class\" is not supported yet where the type is a type parameter";
+		} else {
+			err = Strings.format1("\".@class\" needs an object, but the type of this is \"%q\"; use \".@type.@def\"", t.render);
+		}
+		errAtRange(FileRanges.ofExpr(e)).set("AnnotationError", err);
+		return null;
 	}
 	// The static type of {e}, where "C.f" means the field, not a function that reads it, and "T" is a type parameter.
 	private def typeOf(e: Expr) -> Type {
@@ -655,12 +696,33 @@ class TypeParamDecl extends Decl {
 	new(param) super(param.token) { }
 }
 
+// Stands for the declaration of the actual class of the object {expr}, whose static type is {classType}.
+class ActualClassDecl extends Decl {
+	def expr: Expr;
+	def classType: ClassType;
+	new(token: Token, expr, classType) super(token) { }
+}
+
 // A query in ordinary code, e.g. "x.@a.v". It only runs if {guards} have the given values. If its value depends on
 // {typeParams}, which are all those that are in scope, it is evaluated for each instantiation of the code that it is in.
 class CodeQuery(expr: VarExpr, var guards: List<(Expr, bool)>, typeParams: Array<Type>) {
 	def binding = expr.varbind;		// {expr.varbind} is replaced once the value is known
 	private def values = HashMap<Array<Type>, Result>.new(Arrays.hash(0, _, Type.hash), Arrays.equal<Type>);
 
+	// For "x.@class.@a.v" and the like, what stands for the actual class of "x". Otherwise null.
+	def getActualClass() -> ActualClassDecl {
+		var decl: Decl;
+		match (binding) {
+			AnnotationQuery(d, b, p) => decl = d;
+			AnnotationQueryLength(d, b) => decl = d;
+			AnnotationParam(p) => match (expr.expr.asAnnotation().query.varbind) {	// "x.@class.@r[i].v"
+				AnnotationQuery(d, b, q) => decl = d;
+				_ => ;
+			}
+			_ => ;
+		}
+		return if(ActualClassDecl.?(decl), ActualClassDecl.!(decl));
+	}
 	// The value for {typeArgs}, which is always the same one. {null} is either zero or, if there was an exception, unused.
 	def eval(prog: Program, typeArgs: Array<Type>) -> Result {
 		if (!values.has(typeArgs)) values[typeArgs] = prog.vst.annotationEvaluator.evalInstance(this, typeArgs);
@@ -696,6 +758,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	private var typeArgs: Array<Type>;
 	private def usedParams = Vector<int>.new();
 	var isTypeDependent: bool;		// was a type parameter needed, but not known?
+	private var actualClass: VstClass;	// what ".@class" is, while evaluating a query that has it
 
 	// Set the value of {ann}, or report why it has none.
 	def eval(ann: Annotation) {
@@ -929,6 +992,14 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		}
 		return null;
 	}
+	// Evaluate {query}, "x.@class.@a.v", where the actual class of "x" is {decl}.
+	def evalForClass(query: CodeQuery, decl: VstClass) -> Result {
+		instantiate(null, null);
+		actualClass = decl;
+		var r = evalRead(query);
+		actualClass = null;
+		return r;
+	}
 	// Does a guard of {query} have another value than it needs to, as in "if(C.@a.?, C.@a.v, 0)" without @a?
 	def neverRuns(query: CodeQuery) -> bool {
 		for (l = query.guards; l != null; l = l.tail) {
@@ -979,7 +1050,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	}
 	// Evaluate {expr}, a query that was bound to {q}, e.g. "C.@a.v".
 	def evalQuery(expr: VarExpr, q: VarBinding.AnnotationQuery, use: Annotation) -> Result {
-		if (TypeParamDecl.?(q.decl)) return readAttached(expr, q, use);
+		if (TypeParamDecl.?(q.decl) || ActualClassDecl.?(q.decl)) return readAttached(expr, q, use);
 		if (queries.has(q)) return queries[q];
 		var r = readAttached(expr, q, use);
 		// an exception can be due to a cycle that does not matter when starting elsewhere
@@ -1014,6 +1085,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 			isTypeDependent = true;
 			return (null, newException(range, use, "the result of this query depends on a type parameter"));
 		}
+		if (ActualClassDecl.?(decl)) return findAttached(actualClass, binding, range, use);
 		if (decl == null) return findWithoutDecl(binding, range, use);
 		var key = (decl, binding);
 		if (found.has(key)) return (found[key], null);
@@ -1264,9 +1336,27 @@ component AnnotationEvaluators {
 		}
 	}
 	// The method that generated code is said to be in.
-	def newMethod(root: VstClass) -> VstMethod {
-		var func = VstFunc.new(VstList<ParamDecl>.new(root.token.range(), null), ReturnType.Void, null);
-		var m = VstMethod.new(false, root.token, null, func);
+	def newMethod(root: VstClass) -> VstMethod { return newHiddenMethod(root, root.token, ReturnType.Void); }
+	// A method of {decl} that evaluates {query}, which has ".@class". It overrides {overridden}, unless that is null.
+	def newQueryMethod(decl: VstClass, name: Token, query: CodeQuery, overridden: VstMethod) -> VstMethod {
+		var tref = TypeRef.new();
+		tref.binding = query.expr.exactType;
+		var m = newHiddenMethod(decl, name, ReturnType.Explicit(tref));
+		m.isSynthetic = true;
+		m.classQuery = query;
+		m.overridden = overridden;
+		m.root = if(overridden == null, m, overridden.root);
+		return m;
+	}
+	// The part of {query}, "x.@class.@a.v", that comes after "@class".
+	def afterClass(query: VarExpr) -> string {
+		var name = query.ident.name.image, inner = query.expr;
+		if (IndexExpr.?(inner)) inner = IndexExpr.!(inner).receiver;
+		return Strings.format2("%s.%s", VarExpr.!(inner).ident.name.image, name);
+	}
+	private def newHiddenMethod(root: VstClass, name: Token, rettype: ReturnType) -> VstMethod {
+		var func = VstFunc.new(VstList<ParamDecl>.new(name.range(), null), rettype, null);
+		var m = VstMethod.new(false, name, null, func);
 		m.receiver = root;
 		func.thisParam = ParamDecl.new(root.token, null);
 		func.thisParam.vtype = root.getDeclaredType();

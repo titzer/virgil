@@ -50,7 +50,12 @@ else
 	do_print_tests
 	do_inst_tests
 
-	TESTS=*.v3
+	TESTS=ann_*.v3
+	execute_tests
+
+	# The test runner for the JVM does not know AnnotationException.
+	TEST_TARGETS=$(for t in $TEST_TARGETS; do if [[ $t != jvm && $t != jar ]]; then echo $t; fi; done)
+	TESTS=exc_*.v3
 fi
 
 execute_tests
