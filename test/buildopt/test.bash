@@ -20,3 +20,7 @@ for level in "" "-O0" "-O2"; do
 		execute_tests
 	done
 done
+
+# This is also off by default, and does not depend on the level.
+V3C_OPTS="$BASE_OPTS -opt=+PartialSpecialization"
+execute_tests
