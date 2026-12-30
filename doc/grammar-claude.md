@@ -297,6 +297,7 @@ Term      ::= ... | Annotation+ '(' Expr,* ')'          // annotated expression
                   | Annotation                          // value; not followed by '(' or the start of a Term
                   | AnnotationName                      // followed by '.', e.g. the '@p' in '@p.x'
 MemberRef ::= ... | AnnotationName                      // annotation query, e.g. x.@ann
+                  | '@'                                 // list of all annotations, x.@
 ```
 
 `Annotation*` is allowed before:
