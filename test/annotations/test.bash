@@ -2,10 +2,12 @@
 
 . ../common.bash annotations
 
-V3C_OPTS="$V3C_OPTS -lang:annotations -lang:open-types -lang:descriptors -lang:read-only-arrays"
+LANG_OPTS="-lang:annotations -lang:open-types -lang:descriptors -lang:read-only-arrays"
+V3C_OPTS="$V3C_OPTS $LANG_OPTS"
 
 # Check the implicit annotations that -print-vst and -print-vst-extra show for ./print/*.v3
 function do_print_tests() {
+	local V3C_OPTS="$LANG_OPTS"	# others can change what is printed, e.g. -unbox-variants
 	cd print
 	print_status Print ""
 	rm -f $OUT/print.out
