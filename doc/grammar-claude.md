@@ -257,6 +257,7 @@ MemberRef ::= id TypeArgs?                   // named member; keywords are accep
             | decimal                        // tuple element, e.g. .0
             | AnnotationName                 // [annotations] annotation query, e.g. x.@ann
             | '@'                            // [annotations] all annotations, x.@
+            | '@type' | '@def' | '@class'    // [annotations] for a further query, e.g. x.@type.@def.@ann
             | '~'
             | '[]=' | '[]'                   // index operator members
 

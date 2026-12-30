@@ -101,6 +101,7 @@ class AnnotationChecker(verifier: Verifier) {
 	private def queue = Vector<(Annotation, VstCompoundVerifier, VstAnnotationAlias)>.new();
 	private def attached = Vector<(List<Annotation>, VstCompoundVerifier)>.new();
 	private def queries = Vector<(VarExpr, List<(Expr, bool)>)>.new();	// outside of annotations
+	private def typeUses = HashMap<Decl, TypeUse>.new(AnnotationEvaluators.hashAnyDecl, Decl.==);
 	private def ERROR = verifier.ERROR;
 
 	// {alias} is the alias whose expansion {ann} is in, if any.
@@ -110,6 +111,21 @@ class AnnotationChecker(verifier: Verifier) {
 	// Add {anns}, all the annotations attached to one thing.
 	def addAttached(anns: List<Annotation>, cv: VstCompoundVerifier) {
 		attached.put(anns, cv);
+	}
+	// What stands for the type written for {decl}, or null if {decl} is not a variable or field. It is always the same one,
+	// so that cycles can be detected.
+	def typeUseOf(decl: Decl) -> TypeUse {
+		if (decl == null) return null;
+		if (typeUses.has(decl)) return typeUses[decl];
+		var tref: TypeRef, anns: VstList<Annotation>;
+		match (decl) {
+			x: VarDecl => tref = x.tref;
+			x: VstField => tref = x.tref;
+			x: VstLayoutField => anns = x.mtref.annotations;
+			_ => return null;
+		}
+		if (tref != null) anns = tref.annotations;
+		return typeUses[decl] = TypeUse.new(decl.token, anns);
 	}
 	// Add {expr}, e.g. "C.@a.v", which is not in an annotation. It is only evaluated if {guards} have the given values.
 	def addQuery(expr: VarExpr, guards: List<(Expr, bool)>) {
@@ -497,20 +513,27 @@ class AnnotationArgChecker extends TypeChecker {
 			var ann = query.expr.asAnnotation();
 			return if(ann != null, names.lookupAnnotationMember(query, ann), NotQueryable(query));	// "@p.@a"
 		}
-		var named = VarExpr.!(query.expr), decl: Decl;
-		if (named.isQuery()) return NotQueryable(query);
+		var named = VarExpr.!(query.expr);
+		var t = if(named.isDeclQuery(), findQueriedType(named, query), findDecl(named, query));
+		if (!t.0) return VarBinding.None;
+		var binding = lookupAnnotationType(query.ident.name);
+		if (binding == null) return VarBinding.None;
+		return query.bind(null, VarBinding.AnnotationQuery(t.1, binding, null), binding.getDeclaredType());
+	}
+	// Find the declaration that {named} names, for {query}. The result is (true, null) for a type without a declaration,
+	// or (false, null) if an error was reported.
+	private def findDecl(named: VarExpr, query: VarExpr) -> (bool, Decl) {
+		var decl: Decl;
+		if (named.isQuery()) { NotQueryable(query); return (false, null); }
 		match (names.lookupBinding(named, null)) {
-			None => return VarBinding.None;
+			None => return (false, null);
 			Void => ;
 			Type(t) => {
-				if (TypeParamType.?(t)) {
-					errAtRange(named.range()).set("AnnotationError", "a query of a type parameter is not supported yet");
-					return VarBinding.None;
-				}
+				if (TypeParamType.?(t)) return OfTypeParam(named);
 				decl = declOf(t);
 			}
 			Local(d) => {
-				if (names == this || d == names.methodEnv.thisParam) return NotQueryable(query);
+				if (names == this || d == names.methodEnv.thisParam) { NotQueryable(query); return (false, null); }
 				decl = names.methodEnv.originalOf(d);
 			}
 			ObjectField(receiver, member) => decl = fieldDecl(member);
@@ -529,17 +552,60 @@ class AnnotationArgChecker extends TypeChecker {
 			EnumConst(member) => decl = member;
 			LayoutFieldDecl(member) => decl = member;
 			ObjectMethod(receiver, member, typeArgs) => {
-				if (names == this && !isVariantCase(named.expr)) return NotQueryable(query);
+				if (names == this && !isVariantCase(named.expr)) { NotQueryable(query); return (false, null); }
 				decl = member;	// "V.P.m"
 			}
 			_ => {
 				decl = findEnumField(named);
-				if (decl == null) return NotQueryable(query);
+				if (decl == null) { NotQueryable(query); return (false, null); }
 			}
 		}
-		var binding = lookupAnnotationType(query.ident.name);
-		if (binding == null) return VarBinding.None;
-		return query.bind(null, VarBinding.AnnotationQuery(decl, binding, null), binding.getDeclaredType());
+		return (true, decl);
+	}
+	// Find what {named}, "x.@type" or "x.@type.@def", names, for {query}. The result is like that of {findDecl}.
+	private def findQueriedType(named: VarExpr, query: VarExpr) -> (bool, Decl) {
+		var token = named.ident.name, name = token.image;
+		if (Strings.equal(name, "@type")) {
+			var t = if(VarExpr.?(named.expr) && !VarExpr.!(named.expr).isDeclQuery(), findDecl(VarExpr.!(named.expr), named), (true, null));
+			if (!t.0) return t;
+			var use = methodEnv.verifier.verifier.annotationChecker.typeUseOf(t.1);
+			if (use != null) return (true, use);
+			errAtRange(FileRanges.ofExpr(named.expr)).set("AnnotationError",
+				"only the type of a variable, parameter, or field has annotations that can be queried; for those of its declaration, use \".@type.@def\"");
+			return (false, null);
+		}
+		if (Strings.equal(name, "@class")) {
+			errAtToken(token).set("AnnotationError", "\".@class\" is not supported yet");
+			return (false, null);
+		}
+		if (!VarExpr.?(named.expr) || !VarExpr.!(named.expr).isDeclQuery() || !Strings.equal(VarExpr.!(named.expr).ident.name.image, "@type")) {
+			errAtToken(token).set("AnnotationError", "\".@def\" can only be used after \".@type\"");
+			return (false, null);
+		}
+		var e = VarExpr.!(named.expr).expr, numErrors = ERROR.numErrors, t = typeOf(e);
+		if (ERROR.numErrors != numErrors) return (false, null);
+		if (TypeParamType.?(t)) return OfTypeParam(e);
+		return (true, declOf(t));
+	}
+	// The static type of {e}, where "C.f" means the field, not a function that reads it.
+	private def typeOf(e: Expr) -> Type {
+		if (VarExpr.?(e) && VarExpr.!(e).expr != null) {
+			var v = VarExpr.!(e);
+			match (names.lookupBinding(v, null)) {
+				None => return null;
+				ClassField(receiver, member) => return Function.getReturnType(v.exactType);
+				LayoutFieldDecl(member) => return member.mtref.getType();
+				_ => {
+					var f = findEnumField(v);
+					if (ParamDecl.?(f)) return ParamDecl.!(f).vtype;
+				}
+			}
+		}
+		return names.inferClosedType(e);
+	}
+	private def OfTypeParam(e: Expr) -> (bool, Decl) {
+		errAtRange(FileRanges.ofExpr(e)).set("AnnotationError", "a query of a type parameter is not supported yet");
+		return (false, null);
 	}
 	private def isVariantCase(expr: Expr) -> bool {
 		return VarExpr.?(expr) && VarExpr.!(expr).varbind.tag == VarBinding.VariantCase.tag;
@@ -917,7 +983,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	private def findImplicit(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
 		var builtins = prog.vst.builtins;
 		var inherited = builtins.isOn(builtins.inherited, binding), scoped = builtins.isOn(builtins.scoped, binding);
-		if (!inherited && !scoped) return ([], null);
+		if ((!inherited && !scoped) || TypeUse.?(decl)) return ([], null);
 		var t = getTargets(binding);
 		if (t.1 != null) return (null, t.1);
 		if ((t.0 & builtins.maskOf(AnnotationScopes.kindOf(decl))) == 0) return ([], null);
@@ -1125,6 +1191,9 @@ component AnnotationEvaluators {
 	def hashDecl(decl: VstAnnotationDecl) -> int {
 		return decl.token.beginLine * 31 + decl.token.beginColumn;
 	}
+	def hashAnyDecl(decl: Decl) -> int {
+		return decl.token.beginLine * 31 + decl.token.beginColumn;
+	}
 	def hashAttached(decl: Decl, binding: VstAnnotationDecl) -> int {
 		return decl.token.beginLine * 1023 + decl.token.beginColumn * 31 + binding.token.beginLine;
 	}
@@ -1133,6 +1202,7 @@ component AnnotationEvaluators {
 	}
 	// Render {e}, a name like "C.f".
 	def renderName(e: Expr, buf: StringBuilder) -> StringBuilder {
+		if (!VarExpr.?(e)) return buf.puts("(...)");	// e.g. in "f(x).y"
 		var v = VarExpr.!(e);
 		if (v.expr != null) renderName(v.expr, buf).putc('.');
 		return buf.puts(v.ident.name.image);
