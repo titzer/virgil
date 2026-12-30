@@ -15,7 +15,12 @@ class Verifier(compiler: Compiler, prog: Program) {
 	var numImports = 0;
 	def var annotationChecker: AnnotationChecker;
 
-	new() { annotationChecker = AnnotationChecker.new(this); }
+	private var annotationEvaluator: AnnotationEvaluator;
+	def var distinctTypes: DistinctTypes;
+	new() {
+		annotationChecker = AnnotationChecker.new(this);
+		distinctTypes = DistinctTypes.new(this);
+	}
 
 
 	def forAll<T>(vec: Vector<T>, do: T -> void) {
@@ -68,7 +73,7 @@ class Verifier(compiler: Compiler, prog: Program) {
 			for (r in vst.fieldRedefs.asArray()) redefineField(r, tc);
 		}
 		if (ERROR.noErrors && vst.builtins != null) {
-			var evaluator = AnnotationEvaluator.new(compiler, prog);
+			var evaluator = getAnnotationEvaluator();
 			annotationChecker.evaluate(evaluator);
 			if (ERROR.noErrors) vst.annotationEvaluator = evaluator;
 		}
@@ -76,6 +81,11 @@ class Verifier(compiler: Compiler, prog: Program) {
 
 		prog.wasmFuncId_internal = numImports;
 		prog.numImports = numImports;
+	}
+	// There is only one, because annotations are equal only if the strings in them are the same objects.
+	def getAnnotationEvaluator() -> AnnotationEvaluator {
+		if (annotationEvaluator == null) annotationEvaluator = AnnotationEvaluator.new(compiler, prog);
+		return annotationEvaluator;
 	}
 	def buildFile(file: VstFile) {
 		if (file == null) return;
@@ -1477,6 +1487,12 @@ class VstCompoundVerifier {
 	def resolveType(tref: TypeRef, typeEnv: TypeEnv) -> Type {
 		resolveAnnotations(tref.annotations, VSTKind.TypeUse);
 		if (tref.binding != null) return tref.binding;
+		var t = resolveUnannotatedType(tref, typeEnv);
+		if (tref.annotations == null) return t;
+		tref.binding = null;	// not known yet, in case the annotations refer to it
+		return tref.binding = verifier.distinctTypes.apply(tref, t, this);
+	}
+	private def resolveUnannotatedType(tref: TypeRef, typeEnv: TypeEnv) -> Type {
 		match (tref) {
 			x: FuncTypeRef => {
 				var paramType = resolveType(x.paramType, typeEnv);
@@ -1798,7 +1814,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return a;
 	}
 	def visitIf(stmt: IfStmt, outer: Type) -> Type {
-		typeCheckExpr(stmt.cond, Bool.TYPE, "if condition");
+		typeCheckUse(stmt.cond, Bool.TYPE, "if condition");
 		var prev = enterGuard(stmt.cond, true);
 		var tf = typeCheckStmtWithNewScope(stmt.tbranch);
 		flow = FLOW_THRU;
@@ -1833,7 +1849,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 	}
 	def visitWhile(stmt: WhileStmt, outer: Type) -> Type {
 		stmt.loopNum = pushLoop();
-		typeCheckExpr(stmt.cond, Bool.TYPE, "while condition");
+		typeCheckUse(stmt.cond, Bool.TYPE, "while condition");
 		typeCheckStmtWithNewScope(stmt.body);
 		popLoop();
 		flow = FLOW_THRU;
@@ -1843,7 +1859,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		var prev = methodEnv.env.enterScope();
 		checkVarDecl(stmt.varDecl);
 		stmt.loopNum = pushLoop();
-		typeCheckExpr(stmt.cond, Bool.TYPE, "for condition");
+		typeCheckUse(stmt.cond, Bool.TYPE, "for condition");
 		inferClosedType(stmt.update);
 		typeCheckStmtWithNewScope(stmt.body);
 		popLoop();
@@ -2782,8 +2798,12 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return partialParamTypes;
 	}
 	def visitNot(expr: NotExpr, outer: Type) -> Type {
-		typeCheckExpr(expr.expr, Bool.TYPE, "boolean not operator");
-		return Bool.TYPE;
+		var e = expr.expr, isDistinct = outer != null && Distinct.is(outer) && Distinct.baseOf(outer) == Bool.TYPE;
+		var t = if(isDistinct, outer, Bool.TYPE);
+		if (e.exactType == null) e.exactType = elim(e.accept(this, t));
+		if (Distinct.is(e.exactType) && Distinct.baseOf(e.exactType) == Bool.TYPE) t = e.exactType;	// if it is not {outer}, the caller reports it
+		typeCheckExpr(e, t, "boolean not operator");
+		return t;
 	}
 	def visitNeg(expr: NegExpr, outer: Type) -> Type {
 		if (outer != null) typeCheckExpr(expr.expr, outer, "unary negate operator");
@@ -2846,7 +2866,9 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 				errAtToken(infix.token).UnresolvedOp(infix.token, ltype, null);
 				return getErrorType();
 			}
-			typeCheckExpr(expr.expr, infix.op.sig.paramTypes[1], "compound assignment");
+			var rtype = infix.op.sig.paramTypes[1];
+			if (isShift(infix.infix)) typeCheckUse(expr.expr, rtype, "compound assignment");
+			else typeCheckExpr(expr.expr, rtype, "compound assignment");
 			return infix.op.sig.returnType();
 		} else {
 			typeCheckExpr(expr.expr, ltype, "assignment");
@@ -2860,6 +2882,8 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			ssa.setWrittenInLoop(l.head);
 		}
 	}
+	private def isLogical(op: V3Infix) -> bool { return op == V3Infix.AndAnd || op == V3Infix.OrOr; }
+	private def isShift(op: V3Infix) -> bool { return op == V3Infix.Shl || op == V3Infix.Sar || op == V3Infix.Shr; }
 	def visitBinOp(expr: BinOpExpr, outer: Type) -> Type {
 		var ltype = inferClosedType(expr.left), prev = methodEnv.guards;
 		if (expr.op.infix == V3Infix.AndAnd) enterGuard(expr.left, true);
@@ -2875,8 +2899,10 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		expr.set(op);
 		if (op.sig == null) return V3.fail("sig null");
 		if (op.sig.paramTypes == null) return V3.fail1("paramtypes null %q", op.render);
-		typeCheckExpr(expr.left, op.sig.paramTypes[0], "infix operator");
-		typeCheckExpr(expr.right, op.sig.paramTypes[1], "infix operator");
+		if (isLogical(expr.op.infix)) typeCheckUse(expr.left, op.sig.paramTypes[0], "infix operator");
+		else typeCheckExpr(expr.left, op.sig.paramTypes[0], "infix operator");
+		if (isLogical(expr.op.infix) || isShift(expr.op.infix)) typeCheckUse(expr.right, op.sig.paramTypes[1], "infix operator");
+		else typeCheckExpr(expr.right, op.sig.paramTypes[1], "infix operator");
 		return op.sig.returnType();
 	}
 	def visitIfExpr(expr: IfExpr, outer: Type) -> Type {
@@ -2886,7 +2912,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			errAtExpr(expr).ArityMismatch(what, 3, len);
 			return getErrorType();
 		}
-		typeCheckExpr(args[0], Bool.TYPE, what);
+		typeCheckUse(args[0], Bool.TYPE, what);
 		var a = args[1], atype = outer, prev = enterGuard(args[0], true);
 		if (outer != null) typeCheckExpr(a, outer, what);
 		else atype = inferClosedType(a);
@@ -2905,6 +2931,8 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 
 		// typecheck and unify
 		var wtype = TypeSystem.widen(atype, btype);
+		if (wtype == null && Literal.?(b) && Distinct.is(atype)) wtype = atype;	// the literal gets that type
+		if (wtype == null && Literal.?(a) && Distinct.is(btype)) wtype = btype;
 		if (wtype != null) {
 			if (a.exactType != wtype) typeCheckExpr(a, wtype, what);
 			if (b.exactType != wtype) typeCheckExpr(b, wtype, what);
@@ -3060,8 +3088,17 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 				if (rtype == null) return;  // error already reported
 			}
 			if (TypeSystem.isPromotable(exactType, outerType)) expr.implicitType = outerType;
+			else if (Literal.?(expr) && Distinct.is(outerType) && Distinct.baseOf(outerType) == exactType) expr.exactType = outerType;
 			else errAtExpr(expr).TypeError(outerType, exactType, op);
 		}
+	}
+	// Check {expr}, e.g. a condition or shift count, whose value is used here and not kept. So if its type is distinct,
+	// like "@a bool", that does not matter.
+	def typeCheckUse(expr: Expr, outerType: Type, op: string) {
+		if (expr.exactType == null) expr.exactType = elim(expr.accept(this, outerType));
+		var base = Distinct.baseOf(expr.exactType);
+		if (base == expr.exactType || !TypeSystem.isPromotable(base, outerType)) return typeCheckExpr(expr, outerType, op);
+		if (base != outerType) expr.implicitType = outerType;
 	}
 	// Try representation changes of integer literals.
 	def TryRepresentationChangeOfLiteral(lit: IntLiteral, outer: Type) -> Type {

@@ -11,11 +11,12 @@ class BuiltinAnnotations(file: VstFile) {
 	def required = BuiltinAnnotationSource.find(file, "@required");		// an annotation field that must be given a value
 	def scoped = BuiltinAnnotationSource.find(file, "@scoped");		// applies to everything inside what it is attached to
 	def inherited = BuiltinAnnotationSource.find(file, "@inherited");	// applies to what extends or overrides what it is attached to
+	def distinctType = BuiltinAnnotationSource.find(file, "@distinct_type");	// "@a T" is another type than "T"
 	def kinds = BuiltinAnnotationSource.targetKinds(file);
 
 	// Is {decl} one of the above?
 	def isMeta(decl: VstAnnotationDecl) -> bool {
-		return decl != null && (decl == target || decl == repeatable || decl == required || decl == scoped || decl == inherited);
+		return decl != null && (decl == target || decl == repeatable || decl == required || decl == scoped || decl == inherited || decl == distinctType);
 	}
 	// Is the result of a query for {decl} a list?
 	def isList(decl: VstAnnotationDecl) -> bool { return decl.isAny() || isOn(repeatable, decl); }
@@ -59,6 +60,8 @@ component BuiltinAnnotationSource {
 		"type @scoped[@default*];",
 		"@target[TargetKind.AnnotationType]",
 		"type @inherited;",
+		"@target[TargetKind.AnnotationType]",
+		"type @distinct_type[values: bool = true];",
 		"@target[TargetKind.AnnotationField]",
 		"type @required;"
 	];
@@ -102,6 +105,7 @@ class AnnotationChecker(verifier: Verifier) {
 	private def attached = Vector<(List<Annotation>, VstCompoundVerifier)>.new();
 	private def queries = Vector<CodeQuery>.new();
 	private def classQueries = Vector<VstMethod>.new();	// the hidden methods for ".@class"
+	private def reported = Vector<Expr>.new();	// arguments of a @distinct_type with errors, which are checked early
 	private def typeUses = HashMap<Decl, TypeUse>.new(AnnotationEvaluators.hashAnyDecl, Decl.==);
 	private def ERROR = verifier.ERROR;
 
@@ -170,7 +174,13 @@ class AnnotationChecker(verifier: Verifier) {
 	// can be more than one.
 	private def checkImplicit(decl: VstAnnotationDecl) {
 		var builtins = verifier.prog.vst.builtins;
-		if (builtins == null || !builtins.isOn(builtins.repeatable, decl)) return;
+		if (builtins == null) return;
+		if (builtins.isOn(builtins.distinctType, decl)) for (meta in [builtins.scoped, builtins.inherited]) {
+			if (!builtins.isOn(meta, decl)) continue;
+			decl.declClass.verifier.errAtDecl(decl).set("AnnotationError", Strings.format2(
+				"annotation type \"%s\" cannot be both \"%s\" and \"@distinct_type\" yet", decl.name(), meta.name()));
+		}
+		if (!builtins.isOn(builtins.repeatable, decl)) return;
 		for (meta in [builtins.scoped, builtins.inherited]) {
 			if (!builtins.isOn(meta, decl)) continue;
 			decl.declClass.verifier.errAtDecl(decl).set("AnnotationError", Strings.format2(
@@ -289,7 +299,21 @@ class AnnotationChecker(verifier: Verifier) {
 		if (typeCon.kind == Kind.VOID && typeCon.arity < 0) return;	// unresolved type, already reported
 		checkExpr(value, param.vtype, "annotation argument", cv, alias);
 	}
+	// Check {value}, an argument of a @distinct_type, before other arguments. Returns {false} if there is an error.
+	def checkEarly(value: Expr, expected: Type, cv: VstCompoundVerifier, alias: VstAnnotationAlias) -> bool {
+		if (isReported(value)) return false;
+		var numErrors = ERROR.numErrors;
+		checkExpr(value, expected, "annotation argument", cv, alias);
+		if (ERROR.numErrors == numErrors) return true;
+		reported.put(value);
+		return false;
+	}
+	private def isReported(value: Expr) -> bool {
+		for (i < reported.length) if (reported[i] == value) return true;
+		return false;
+	}
 	private def checkExpr(value: Expr, expected: Type, what: string, cv: VstCompoundVerifier, alias: VstAnnotationAlias) {
+		if (isReported(value)) return;
 		// check the form first, because type checking e.g. a function expression has side effects
 		if (!checkConstant(value, cv)) return;
 		var numErrors = ERROR.numErrors, prev = cv.aliasScope;
@@ -417,6 +441,181 @@ class AnnotationChecker(verifier: Verifier) {
 		return f.constness == Constness.Constant;
 	}
 }
+// Makes types like "@meters int", whose annotations are a @distinct_type. The same annotations, with the same values,
+// always make the same type. Types are needed long before other annotations are evaluated, so their arguments are checked
+// and evaluated here, and can only refer to what is already known.
+class DistinctTypes(verifier: Verifier) {
+	private def types = Vector<Type>.new();
+	private def resolving = Vector<ParamDecl>.new();	// the parameters whose types are being resolved, to detect cycles
+
+	// Apply the annotations on {tref}, which names the type {t}. The result is {t} if none is a @distinct_type.
+	def apply(tref: TypeRef, t: Type, cv: VstCompoundVerifier) -> Type {
+		if (verifier.prog.vst.builtins == null) return t;
+		var anns = Vector<Annotation>.new();
+		for (l = tref.annotations.list; l != null; l = l.tail) {
+			for (e in if(l.head.alias != null, l.head.expanded, [l.head])) {	// {null} if an error was reported
+				if (e.binding == null) continue;	// a query or "@ps[i]", which {AnnotationTargetChecker} reports
+				var meta = findMeta(e.binding);
+				if (meta == null) continue;
+				e.isDistinct = true;
+				if (isError(t) || !isAllowed(meta, e, t, cv) || !evaluate(e, cv)) continue;
+				anns.put(e);
+			}
+		}
+		if (anns.length == 0) return t;
+		// the order of annotations of different types does not matter
+		var sorted = anns.extract();
+		for (i = 1; i < sorted.length; i++) {
+			var a = sorted[i], j = i;
+			while (j > 0 && sorted[j - 1].binding.typeCon.uid > a.binding.typeCon.uid) {
+				sorted[j] = sorted[j - 1];
+				j--;
+			}
+			sorted[j] = a;
+		}
+		for (i < types.length) {
+			var found = Distinct.annotationsOf(types[i]);
+			if (!sameValues(found, sorted)) continue;
+			if (Distinct.baseOf(types[i]) == t) return types[i];
+			sorted = found;		// see {Distinct.isSame}
+		}
+		var buf = StringBuilder.new();
+		for (a in sorted) AnnotationEvaluators.renderValue(a.value, a.binding.getDeclaredType(), buf).sp();
+		var r = Distinct.newType(PrimType.!(t), t.render(buf).toString(), sorted, verifier.prog.typeCache);
+		types.put(r);
+		return r;
+	}
+	private def sameValues(a: Array<Annotation>, b: Array<Annotation>) -> bool {
+		if (a.length != b.length) return false;
+		for (i < a.length) {
+			if (a[i].binding != b[i].binding || !Values.deepIdentical(a[i].value.values, b[i].value.values)) return false;
+		}
+		return true;
+	}
+	private def isError(t: Type) -> bool { return t == null || (t.typeCon.kind == Kind.VOID && t.typeCon.arity < 0); }
+	// The @distinct_type annotation on {decl}, or null if there is none.
+	private def findMeta(decl: VstAnnotationDecl) -> Annotation {
+		if (decl.annotations == null) return null;
+		decl.declClass.verifier.resolveAnnotations(decl.annotations, VSTKind.AnnotationType);
+		for (l = decl.annotations.list; l != null; l = l.tail) {
+			for (e in if(l.head.alias != null, l.head.expanded, [l.head])) {
+				if (e.binding == verifier.prog.vst.builtins.distinctType) return e;
+			}
+		}
+		return null;
+	}
+	// Does {ann}, whose type has the @distinct_type annotation {meta}, make a type from {t}? It can be ignored for value
+	// types; if {t} is not supported, this reports an error.
+	private def isAllowed(meta: Annotation, ann: Annotation, t: Type, cv: VstCompoundVerifier) -> bool {
+		var what: string;
+		match (t.typeCon.kind) {
+			INT, FLOAT, BOOL => ;
+			ENUM, ENUM_SET, VARIANT, TUPLE, VOID => what = "this type";
+			TYPE_PARAM => what = "a type parameter";
+			_ => return NotSupported(ann, "this type", t, cv);
+		}
+		if (what == null || !TypeParamType.?(t)) {
+			if (!evaluate(meta, ann.binding.declClass.verifier)) return false;
+			var param = meta.getParams().head;
+			if (!Bool.unbox(verifier.getAnnotationEvaluator().evalParam(meta, param))) return false;
+		}
+		return what == null || NotSupported(ann, what, t, cv);
+	}
+	private def NotSupported(ann: Annotation, what: string, t: Type, cv: VstCompoundVerifier) -> bool {
+		cv.errAtRange(ann.range()).set("AnnotationError", Strings.format3(
+			"\"%s\" is a \"@distinct_type\", which is not supported yet for %s, \"%q\"", ann.name.image, what, t.render));
+		return false;
+	}
+	// Set the value of {ann}, which is attached in the scope of {cv}. Returns {false} if an error was reported.
+	private def evaluate(ann: Annotation, cv: VstCompoundVerifier) -> bool {
+		if (ann.value != null) return true;
+		if (!checkArgs(ann, cv)) return false;
+		verifier.getAnnotationEvaluator().eval(ann);
+		return ann.value != null;
+	}
+	private def checkArgs(ann: Annotation, cv: VstCompoundVerifier) -> bool {
+		if (ann.invalidArgs || ann.boundArgs == null) return false;
+		var alias: VstAnnotationAlias, scope = cv;
+		if (ann.use != null) {
+			if (!checkArgs(ann.use, cv)) return false;
+			alias = ann.use.alias;
+			scope = alias.verifier;
+		}
+		var i = 0, own = if(ann.alias != null, ann.alias.verifier, ann.binding.declClass.verifier);
+		for (l = ann.getParams(); l != null; l = l.tail) {
+			var p = l.head, arg = ann.boundArgs[i++];
+			if (p.isAnnotation()) {
+				cv.errAtRange(ann.range()).set("AnnotationError", Strings.format1(
+					"an annotation with a parameter that is an annotation, \"%s\", is not supported yet as a \"@distinct_type\"", p.name()));
+				return false;
+			}
+			if (!resolveParam(p, own)) return false;
+			if (arg != null) { if (!check(p, arg, scope, alias)) return false; }
+			else if (p.init != null) { if (!check(p, p.init, own, null)) return false; }
+		}
+		return true;
+	}
+	// Resolve the type of {p} now, if that was not done yet.
+	private def resolveParam(p: ParamDecl, cv: VstCompoundVerifier) -> bool {
+		if (p.vtype != null) return !isError(p.vtype);
+		for (i < resolving.length) if (resolving[i] == p) {
+			cv.errAtDecl(p).set("AnnotationError", Strings.format1("the type of parameter \"%s\" depends on itself", p.name()));
+			return false;
+		}
+		resolving.put(p);
+		var t = cv.resolveType(p.tref, cv.compound.typeEnv);
+		resolving.resize(resolving.length - 1);
+		p.vtype = t;
+		return !isError(t);
+	}
+	private def check(p: ParamDecl, arg: Expr, cv: VstCompoundVerifier, alias: VstAnnotationAlias) -> bool {
+		var e = findUnknown(arg, cv, alias);
+		if (e != null) {
+			cv.errAtRange(FileRanges.ofExpr(e)).set("AnnotationError",
+				"in an annotation that is a \"@distinct_type\", an argument can only have literals, enum cases, and alias parameters");
+			return false;
+		}
+		return verifier.annotationChecker.checkEarly(arg, p.vtype, cv, alias);
+	}
+	// Find a part of {e} whose value is not known yet, or null if there is none.
+	private def findUnknown(e: Expr, cv: VstCompoundVerifier, alias: VstAnnotationAlias) -> Expr {
+		def rec = findUnknown(_, cv, alias);
+		match (e) {
+			x: Literal => return null;
+			x: StringExpr => return null;
+			x: TupleExpr => return findUnknownIn(x.exprs, rec);
+			x: ArrayExpr => return findUnknownIn(x.exprs, rec);
+			x: IfExpr => return findUnknownIn(x.exprs, rec);
+			x: NotExpr => return rec(x.expr);
+			x: NegExpr => return rec(x.expr);
+			x: BitwiseNegExpr => return rec(x.expr);
+			x: BinOpExpr => {
+				var l = rec(x.left);
+				return if(l != null, l, rec(x.right));
+			}
+			x: VarExpr => {
+				if (x.expr == null) {
+					if (alias != null) for (l = alias.getParams(); l != null; l = l.tail) {
+						if (Strings.equal(l.head.name(), x.ident.name.image)) return null;
+					}
+					return x;
+				}
+				if (!VarExpr.?(x.expr) || VarExpr.!(x.expr).expr != null) return x;
+				var tc = cv.compound.typeEnv.lookup(VarExpr.!(x.expr).ident.name.image);
+				if (tc == null || tc.kind != Kind.ENUM) return x;
+				return if(EnumType.!(tc.create0()).lookupCase(x.ident.name.image) == null, x);
+			}
+			_ => return e;
+		}
+	}
+	private def findUnknownIn(exprs: VstList<Expr>, rec: Expr -> Expr) -> Expr {
+		for (l = exprs.list; l != null; l = l.tail) {
+			var e = rec(l.head);
+			if (e != null) return e;
+		}
+		return null;
+	}
+}
 // Type checks an annotation's argument. It can refer to top-level declarations, and to the parameters of
 // {alias} if it is in an alias's expansion, but not to anything else that is in scope where it is written.
 class AnnotationArgChecker extends TypeChecker {
@@ -535,7 +734,18 @@ class AnnotationArgChecker extends TypeChecker {
 		if (!t.0) return VarBinding.None;
 		var binding = lookupAnnotationType(query.ident.name);
 		if (binding == null) return VarBinding.None;
-		return query.bind(null, VarBinding.AnnotationQuery(t.1, binding, null), binding.getDeclaredType());
+		var builtins = methodEnv.verifier.verifier.prog.vst.builtins, decl = t.1;
+		var isDistinct = builtins != null && !binding.isAny() && builtins.isOn(builtins.distinctType, binding);
+		if (TypeUse.?(decl) && (isDistinct || (binding.isAny() && decl.annotations == null))) {
+			decl = findDistinctType(VarExpr.!(query.expr).expr, decl);
+		}
+		if (TypeArgDecl.?(decl) && !binding.isAny() && !isDistinct) {
+			errAtToken(query.ident.name).set("AnnotationError", Strings.format1(
+				"a type argument only has annotations that are \"@distinct_type\", which \"%s\" is not; for those of its declaration, use \".@type.@def\"",
+				binding.name()));
+			return VarBinding.None;
+		}
+		return query.bind(null, VarBinding.AnnotationQuery(decl, binding, null), binding.getDeclaredType());
 	}
 	// Find the declaration that {named} names, for {query}. The result is (true, null) for a type without a declaration,
 	// or (false, null) if an error was reported.
@@ -547,7 +757,7 @@ class AnnotationArgChecker extends TypeChecker {
 			Void => ;
 			Type(t) => {
 				if (TypeParamType.?(t)) {
-					errAtRange(named.range()).set("AnnotationError", "a query of a type parameter is only supported after \".@type.@def\"");
+					errAtRange(named.range()).set("AnnotationError", "a query of a type parameter is only supported after \".@type\" or \".@type.@def\"");
 					return (false, null);
 				}
 				decl = AnnotationEvaluators.declOf(t);
@@ -582,10 +792,28 @@ class AnnotationArgChecker extends TypeChecker {
 		}
 		return (true, decl);
 	}
+	// The @distinct_type annotations of a variable or field {e} are part of its type, which can be inferred. Find what stands
+	// for that type, given {use}, which stands for the type as it was written.
+	private def findDistinctType(e: Expr, use: Decl) -> Decl {
+		var numErrors = ERROR.numErrors, t = typeOf(e);
+		if (ERROR.numErrors != numErrors) return use;
+		if (TypeParamType.?(t)) return TypeArgDecl.new(TypeParamType.!(t));
+		return TypeUse.new(use.token, VstList.new(use.token.range(), Lists.fromArray(Distinct.annotationsOf(t))));
+	}
+	// The type parameter that {e}, which is not in an annotation, names, or null if it is something else.
+	private def findTypeParam(e: Expr) -> TypeParamType {
+		if (!VarExpr.?(e) || VarExpr.!(e).isDeclQuery() || VarExpr.!(e).isQuery()) return null;
+		match (names.lookupBinding(VarExpr.!(e), null)) {
+			Type(t) => return if(TypeParamType.?(t), TypeParamType.!(t));
+			_ => return null;
+		}
+	}
 	// Find what {named}, "x.@type" or "x.@type.@def", names, for {query}. The result is like that of {findDecl}.
 	private def findQueriedType(named: VarExpr, query: VarExpr) -> (bool, Decl) {
 		var token = named.ident.name, name = token.image;
 		if (Strings.equal(name, "@type")) {
+			var param = if(names != this, findTypeParam(named.expr));
+			if (param != null) return (true, TypeArgDecl.new(param));
 			var t = if(VarExpr.?(named.expr) && !VarExpr.!(named.expr).isDeclQuery(), findDecl(VarExpr.!(named.expr), named), (true, null));
 			if (!t.0) return t;
 			var use = methodEnv.verifier.verifier.annotationChecker.typeUseOf(t.1);
@@ -696,6 +924,11 @@ class TypeParamDecl extends Decl {
 	new(param) super(param.token) { }
 }
 
+// Stands for the type argument that is given for a type parameter, whose annotations are those that make it distinct.
+class TypeArgDecl extends TypeParamDecl {
+	new(param: TypeParamType) super(param) { }
+}
+
 // Stands for the declaration of the actual class of the object {expr}, whose static type is {classType}.
 class ActualClassDecl extends Decl {
 	def expr: Expr;
@@ -777,6 +1010,14 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		if (ex != null) return report(ex);
 		ann.expanded = Array.new(vec.length);
 		for (i < vec.length) ann.expanded[i] = vec[i].0.copyFor(vec[i].1, ann.target);
+	}
+	// The value of {param} in {ann}, whose arguments must be correct. If there is none, an error was reported.
+	def evalParam(ann: Annotation, param: ParamDecl) -> Val {
+		match (evalArg(param, ann, ann.use)) {
+			x: Exception => report(x);
+			x: Val => return x;
+		}
+		return null;
 	}
 	// Report an error in the default for {param}, even if it is never used.
 	def checkDefault(param: ParamDecl) {
@@ -1081,6 +1322,7 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 	private def findAttached(decl: Decl, binding: VstAnnotationDecl, range: FileRange, use: Annotation) -> (Array<(Annotation, Annotation)>, Exception) {
 		if (TypeParamDecl.?(decl)) {
 			var i = indexOf(TypeParamDecl.!(decl).param);
+			if (i >= 0 && TypeArgDecl.?(decl)) return (findDistinct(typeArgs[i], binding), null);
 			if (i >= 0) return findAttached(AnnotationEvaluators.declOf(typeArgs[i]), binding, range, use);
 			isTypeDependent = true;
 			return (null, newException(range, use, "the result of this query depends on a type parameter"));
@@ -1111,6 +1353,12 @@ class AnnotationEvaluator(compiler: Compiler, prog: Program) {
 		finding.resize(finding.length - 1);
 		if (result.1 == null) found[key] = result.0;	// an exception is not remembered, for the same reason as in {evalQuery}
 		return result;
+	}
+	// The annotations of type {binding} that make {t} a distinct type.
+	private def findDistinct(t: Type, binding: VstAnnotationDecl) -> Array<(Annotation, Annotation)> {
+		var vec = Vector<(Annotation, Annotation)>.new();
+		for (a in Distinct.annotationsOf(t)) if (binding.isAny() || a.binding == binding) vec.put(a, a.use);
+		return vec.extract();
 	}
 	// The index of {param} in {typeParams}, or -1 if its value is not known.
 	private def indexOf(param: TypeParamType) -> int {
@@ -1566,6 +1814,9 @@ class AnnotationTargetChecker(builtins: BuiltinAnnotations, evaluator: Annotatio
 	private def checkAnnotation(ann: Annotation, written: Annotation, seen: Vector<VstAnnotationDecl>, cv: VstCompoundVerifier) {
 		var decl = ann.binding;
 		if (decl == null) return;	// a parameter of an alias, e.g. in "def @w[@p] = @v[@p 1]"; depends on the use of @w
+		if (ann.target == VSTKind.TypeUse && !ann.isDistinct && builtins.isOn(builtins.distinctType, decl)) {
+			error(written, describe(ann, written).puts(" is a \"@distinct_type\", so it cannot depend on a query or a list"), cv);
+		}
 		var targets = evaluator.getTargets(decl).0;	// an exception was already reported
 		if ((targets & builtins.maskOf(ann.target)) == 0) {
 			var buf = describe(ann, written).put1(" cannot be attached to %s", if(ann.target == VSTKind.FieldAndFormal, "Field or Formal", ann.target.name));
