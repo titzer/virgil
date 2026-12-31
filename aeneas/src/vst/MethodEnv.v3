@@ -18,6 +18,8 @@ class MethodEnv {
 	var initOrder: int;
 	var numFunExprs: int;
 	var captures: List<(ParamDecl, VarBinding.Local)>;
+	var scope: Decl;			// contains the variables that are bound; see {AnnotationScopes}
+	var guards: List<(Expr, bool)>;		// the code being checked only runs if these conditions have these values
 
 	new(outer, name, func, thisParam, verifier, env) { }
 
@@ -105,7 +107,7 @@ class MethodEnv {
 				return newCompBinding(expr, op);
 			}
 			var newType = Function.newType(paramType, classType);
-			return expr.bind(null, VarBinding.ClassNew(classType, VstNew.!(member), newType), newType);
+			return expr.bind(null, VarBinding.ClassNew(classType, VstNew.!(member), newType), withAnnotationsOf(memberType, newType));
 		}
 		var member = resolveClassMember(expr, classType, name.image);
 		if (member == null) return VarBinding.None;
@@ -115,7 +117,7 @@ class MethodEnv {
 				return expr.bind(null, VarBinding.ClassField(member.receiver, x), memberType);
 			}
 			x: VstMethod => {
-				var memberType = Function.prependParamType(member.receiver, member.memberType);
+				var memberType = withAnnotationsOf(member.memberType, Function.prependParamType(member.receiver, member.memberType));
 				return expr.bind(null, VarBinding.ClassMethod(member.receiver, x, member.typeArgs), memberType);
 			}
 			x: VstDescriptorField => {
@@ -193,7 +195,7 @@ class MethodEnv {
 			x: VstMethod => {
 				if (x.func.returnThis) {
 					var paramType = Function.getParamType(memberType);
-					memberType = Function.newType(paramType, exprType);
+					memberType = withAnnotationsOf(memberType, Function.newType(paramType, exprType));
 				}
 				var list = makeTypeArgsList("method", expr, x.typeParams);
 				if (list != null) {
@@ -246,7 +248,7 @@ class MethodEnv {
 				return expr.bind(null, VarBinding.ClassField(variantType, x), memberType);
 			}
 			x: VstMethod => {
-				var memberType = Function.prependParamType(variantType, member.memberType);
+				var memberType = withAnnotationsOf(member.memberType, Function.prependParamType(variantType, member.memberType));
 				return expr.bind(null, VarBinding.ClassMethod(variantType, x, member.typeArgs), memberType);
 			}
 			x: VstVariantTagMember => {
@@ -548,24 +550,22 @@ class MethodEnv {
 	def lookupRefTypeMember(expr: VarExpr, refType: RefType) -> VarBinding {
 		var name = expr.ident.name.image;
 		if (Strings.equal("at", name)) {
-			var op = Opcode.RefLayoutAt(refType).op();
-			return newCompBinding(expr, op);
+			return newCompBinding(expr, newRefOp(Opcode.RefLayoutAt(refType).op(), refType));
 		}
 		if (Strings.equal("of", name)) {
-			var op = Opcode.RefLayoutOf(refType).op();
-			return newCompBinding(expr, op);
+			return newCompBinding(expr, newRefOp(Opcode.RefLayoutOf(refType).op(), refType));
 		}
 		match (refType.layoutDecl.memberMap[name]) {
 			x: VstLayoutField => {
 				if (x.mtref.repeat != null) {
 					var tp = Tuple.newType(Lists.cons2(refType, Int.TYPE));
-					var funcType = Function.newType(tp, x.mtref.getType());
+					var funcType = Function.newType(tp, getSelectorType(refType, x));
 					var bind = if(x.mtref.mtlayout != null,
 						VarBinding.LayoutRepeatedNested(refType, x),
 						VarBinding.LayoutRepeatedField(refType, x));
 					return expr.bind(null, bind, funcType);
 				} else {
-					var funcType = Function.newType(refType, x.mtref.getType());
+					var funcType = Function.newType(refType, getSelectorType(refType, x));
 					var bind = if(x.mtref.mtlayout != null,
 						VarBinding.LayoutNested(refType, x),
 						VarBinding.LayoutField(refType, x));
@@ -575,6 +575,23 @@ class MethodEnv {
 			_ => ;
 		}
 		return VarBinding.None;
+	}
+	// The result type of "refType.x" when used as a function.
+	private def getSelectorType(refType: RefType, x: VstLayoutField) -> Type {
+		var t = x.mtref.getType();
+		return if(x.mtref.mtlayout == null, t, verifier.verifier.distinctTypes.newTypeLike(t, Distinct.drop(refType)));
+	}
+	// Make {op}, which returns a {refType} for some bytes, demand that they have the same annotations.
+	private def newRefOp(op: Operator, refType: RefType) -> Operator {
+		if (!Distinct.is(refType)) return op;
+		var pt = Arrays.dup(op.sig.paramTypes);
+		pt[0] = verifier.verifier.distinctTypes.newTypeLike(pt[0], refType);
+		return Operator.new(op.opcode, Signature.new(null, pt, op.sig.returnTypes));
+	}
+	// The type of a nested ref, declared as {nested}, that is obtained through a {refType}. It is read-only if {refType} is.
+	def nestedRefType(refType: RefType, nested: RefType) -> RefType {
+		var t: Type = if(refType.isWritable(), nested, nested.layoutDecl.readonlyType);
+		return RefType.!(verifier.verifier.distinctTypes.newTypeLike(t, Distinct.drop(refType)));
 	}
 	def lookupTypeParamMember(expr: VarExpr, typeParam: TypeParamType) -> VarBinding {
 		var name = expr.ident.name.image;
@@ -588,11 +605,7 @@ class MethodEnv {
 		var member = refType.layoutDecl.memberMap[name];
 		match (member) {
 			x: VstLayoutField => {
-				var t = x.mtref.getType();
-				// a nested ref obtained through a read-only ref is itself read-only
-				if (x.mtref.mtlayout != null && !V3Ref_TypeCon.!(refType.typeCon).writeable) {
-					t = x.mtref.mtlayout.layoutDecl.readonlyType;
-				}
+				var t = if(x.mtref.mtlayout != null, nestedRefType(refType, x.mtref.mtlayout), x.mtref.getType());
 				if (x.mtref.repeat != null) {
 					var bind = if(x.mtref.mtlayout != null,
 						VarBinding.RefLayoutRepeatedNested(refType, x),
@@ -658,6 +671,15 @@ class MethodEnv {
 		return VarBinding.None;
 	}
 	def lookupInfix(infix: V3Infix, ltype: Type, rtype: Type) -> Operator {
+		// the result may not be what an annotation that can be dropped says, e.g. "x - x" is 0 even if "x" is a "@nonzero int"
+		ltype = Distinct.drop(ltype);
+		rtype = Distinct.drop(rtype);
+		// if one type is distinct, a literal can still be converted to it, but nothing else, and there are no mixed operators
+		var isShift = infix == V3Infix.Shl || infix == V3Infix.Sar || infix == V3Infix.Shr;	// its operands have unrelated types
+		if (rtype != null && ltype != rtype && !isShift && !Distinct.isSame(ltype, rtype)) {
+			if (Distinct.is(ltype)) rtype = ltype;
+			else if (Distinct.is(rtype)) ltype = rtype;
+		}
 		var wtype = if(rtype == null, ltype, TypeSystem.widen(ltype, rtype));
 		var utype = if(wtype == null, ltype, wtype);
 		match (infix) {
@@ -667,6 +689,7 @@ class MethodEnv {
 					else if (FloatType.?(rtype)) wtype = rtype;
 					else if (IntType.?(ltype) && IntType.?(rtype)) return mixedCmp(ltype, rtype, VstOperator.IntMixedEqual);
 				}
+				if (isDistinctBool(wtype)) return Operator.new(Opcode.BoolEq, Signature.new(null, [wtype, wtype], Bool.ARRAY_T));
 				return if(wtype != null, Opcodes.newEqual(wtype)); // XXX: cache float, int ==
 			}
 			NotEq => {
@@ -685,7 +708,7 @@ class MethodEnv {
 			}
 			And => {
 				match (utype.typeCon.kind) { // XXX: use type case
-					BOOL => return Opcodes.opBoolAnd;
+					BOOL => return newBoolOp(Opcodes.opBoolAnd, utype);
 					ENUM_SET => return EnumSetType.!(utype).opcache().opIntersect;
 					ENUM => {
 						var setType = utype = EnumType.!(utype).setType;
@@ -697,7 +720,7 @@ class MethodEnv {
 			}
 			Or => {
 				match (utype.typeCon.kind) { // XXX: use type case
-					BOOL => return Opcode.BoolOr.op();
+					BOOL => return newBoolOp(Opcode.BoolOr.op(), utype);
 					ENUM_SET => return EnumSetType.!(utype).opcache().opUnion;
 					ENUM => {
 						var setType = utype = EnumType.!(utype).setType;
@@ -809,6 +832,11 @@ class MethodEnv {
 		}
 		return null;
 	}
+	private def isDistinctBool(t: Type) -> bool { return t != null && t.typeCon.kind == Kind.BOOL && Distinct.is(t); }
+	// The operators for "bool" have fixed types, so make one from {op} whose operands and result are of type {t}.
+	private def newBoolOp(op: Operator, t: Type) -> Operator {
+		return if(isDistinctBool(t), Operator.new(op.opcode, Signature.new(null, [t, t], [t])), op);
+	}
 	def mixedCmp(ltype: Type, rtype: Type, op: VstOperator) -> Operator {
 		var ta = [ltype, rtype];
 		return Opcode.VstSugar(op, ta, ta, Bool.TYPE).op();
@@ -890,9 +918,20 @@ class MethodEnv {
 			errAtDecl(varDecl).VarDeclError(Strings.format1("variable \"%s\" redefined", varDecl.token.image));
 		}
 		env.bindVar(name, varDecl);
+		varDecl.scope = scope;
 		varDecl.ssa = VstSsaVar.new(); // XXX: move to VstSsaBuilder
 	}
+	// The variable that {decl} is, or that it was captured from.
+	def originalOf(decl: VarDecl) -> VarDecl {
+		if (outer == null) return decl;
+		for (l = captures; l != null; l = l.tail) if (l.head.0 == decl) return outer.originalOf(l.head.1.decl);
+		return decl;
+	}
 	def lookupVar(expr: VarExpr) -> VarBinding {
+		if (expr.tref != null) {	// "(@a int)"
+			var t = resolveType(expr.tref);
+			return expr.bind(null, VarBinding.Type(t), t);
+		}
 		var i = expr.ident, token = i.name, name = token.image;
 		var varDecl = env.lookupVar(name, 0);
 		if (varDecl != null) {
@@ -1051,12 +1090,18 @@ class MethodEnv {
 	}
 	def inferMemberType(member: VstMember) -> Type {
 		var memberType = member.getType();
-		if (memberType != null) return memberType;
+		match (member) {
+			x: VstMethod => return verifier.verifier.distinctTypes.typeOfMethod(x, if(memberType != null, memberType, inferMethodType(x)));
+			_ => if (memberType != null) return memberType;
+		}
 		match (member) {
 			x: VstField => return inferFieldType(x);
-			x: VstMethod => return inferMethodType(x);
 			_ => return Void.ERROR_TYPE;
 		}
+	}
+	// Give {t}, a function type that was made from {methodType}, the annotations of the latter.
+	private def withAnnotationsOf(methodType: Type, t: Type) -> Type {
+		return verifier.verifier.distinctTypes.newTypeLike(t, methodType);
 	}
 	def inferFieldType(fdecl: VstField) -> Type {
 		if (fdecl.initEnv != null) return fdecl.vtype = cyclicMemberTypeInference(fdecl);
